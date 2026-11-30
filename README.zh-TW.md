@@ -23,7 +23,7 @@
 - **雙層 Profile（Standard / Strict）**：
   - `standard`（預設）：鎖定 `limits.telemetry=false`、`limits.connect=false`、`limits.updates={mode:"off", allowNightly:false}` 與兩個環境變數（`T3CODE_TELEMETRY_ENABLED=false`、`T3CODE_OTEL_SDK_DISABLED=true`），保留手機經 Tailscale 連線。T3 Code 0.1.12 以上另外鎖死 Agent feedback（`settings["agentFeedback.mode"]={value:"off", locked:true}`，`t3 feedback` 也會一併停用）。
   - `strict`（`--profile strict` / `-Profile Strict`）：再加鎖 `limits.webhookTasks=false`、`limits.browserCookieImport=false`、`limits.previewTunnel=false` 與 `settings.enableProviderUpdateChecks={value:false, locked:true}`；0.1.12 以上另加 `limits.worktreeLayoutCommands=false`（停用 `t3.json` 的 `worktreeLayout` create／remove 指令）。
-- **依版本產生 policy**：已審計 T3 Code **0.1.11** 與 **0.1.13**。舊版不認得的欄位（T3 Code 遇到不認得的 policy 欄位會拒絕啟動）列在 `baseline.json` 的 `introducedIn`。`apply` 以 `t3` 為準：先用完整 policy 跑 `t3 policy check`，被拒絕時才略過這些欄位；`verify` 在安裝版本支援時一定要求這些鎖定，讀不到 `t3` 版本時回報 `INCOMPLETE`，絕不默默放行。
+- **依版本產生 policy**：已審計 T3 Code **0.1.11** 與 **0.1.13**。舊版不認得的欄位（T3 Code 遇到不認得的 policy 欄位會拒絕啟動）列在 `baseline.json` 的 `introducedIn`。`apply` 以 `t3` 為準：先用完整 policy 跑 `t3 policy check`，被拒絕時才略過這些欄位；`verify` 用同樣的方式判斷：對完整 profile 跑 `t3 policy check`，`t3` 接受就要求所有鎖定；只有被拒絕時才依 `introducedIn` 對照表與安裝版本放寬，讀不到版本時回報 `INCOMPLETE`，絕不默默放行。已用真實 0.1.11 與 0.1.13 server 實測：後備 policy 能讓 0.1.11 啟動並達到 `VERIFIED`，完整 policy 則會讓 0.1.11 拒絕啟動。
 - **5 態 Fail-Closed 判定模型**（支援 `--json` / `-Json` 機器可讀報告）：
   - `0` = `VERIFIED`（唯一允許宣告「已生效／安全」的狀態）
   - `10` = `PENDING_RESTART`（磁碟設定正確，但 T3 Code 尚未啟動或尚未重啟載入新設定）
@@ -31,7 +31,7 @@
   - `30` = `INCOMPLETE`（找不到 `t3` 執行檔、無法讀取執行期資訊、或 WSL 模式只驗了 Windows 端）
   - `1` = `FAIL`（設定缺失／遭註解或後方覆寫、MDM/GPO/WSL 衝突、`t3 policy check` 失敗、`T3 Connect` 未關閉、發現 `cloudflared` 或敏感設定開啟）
 - **實況稽核與更新漂移防線**：
-  - 自動探索 `t3`（含 Windows 的 `%USERPROFILE%\.t3\bin\t3.cmd` 與 WSL2 的 `~/.t3/wsl-runtime/sha256-*/t3`），寫入 policy 前先用 `t3 policy check` 預檢；驗證 running server 指紋與 Linux/WSL `/proc/<pid>/environ`、`t3 status` 與 `cloudflared`（純唯讀、零 DNS 查詢）。
+  - 自動探索 `t3`（含 Windows 的 `%USERPROFILE%\.t3\bin\t3.cmd` 與 WSL2 的 `~/.t3/wsl-runtime/sha256-*/t3`），寫入 policy 前先用 `t3 policy check` 預檢；驗證 running server 載入的就是安裝的 policy（指紋相同，指紋是解析後 policy 內容的 SHA-256；且 `server-runtime.json` 記錄的來源路徑相同）與 Linux/WSL `/proc/<pid>/environ`、`t3 status` 與 `cloudflared`（純唯讀、零 DNS 查詢）。
   - 自動比對本機 `t3 --version`、`t3 policy templates` ADMX schema 與 `t3 --help` 子命令是否偏離 [`t3code-lockdown/references/baseline.json`](t3code-lockdown/references/baseline.json)，並提供 `snapshot` 子命令協助審計新版。
 
 ## 設計細節
