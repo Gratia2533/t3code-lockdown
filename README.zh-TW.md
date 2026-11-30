@@ -23,7 +23,7 @@
 - **雙層 Profile（Standard / Strict）**：
   - `standard`（預設）：鎖定 `limits.telemetry=false`、`limits.connect=false`、`limits.updates={mode:"off", allowNightly:false}` 與兩個環境變數（`T3CODE_TELEMETRY_ENABLED=false`、`T3CODE_OTEL_SDK_DISABLED=true`），保留手機經 Tailscale 連線。T3 Code 0.1.12 以上另外鎖死 Agent feedback（`settings["agentFeedback.mode"]={value:"off", locked:true}`，`t3 feedback` 也會一併停用）。
   - `strict`（`--profile strict` / `-Profile Strict`）：再加鎖 `limits.webhookTasks=false`、`limits.browserCookieImport=false`、`limits.previewTunnel=false` 與 `settings.enableProviderUpdateChecks={value:false, locked:true}`；0.1.12 以上另加 `limits.worktreeLayoutCommands=false`（停用 `t3.json` 的 `worktreeLayout` create／remove 指令）。
-- **依版本產生 policy**：已審計 T3 Code **0.1.11** 與 **0.1.13**。舊版不認得的欄位（T3 Code 遇到不認得的 policy 欄位會拒絕啟動）列在 `baseline.json` 的 `introducedIn`，只有本機 `t3` 版本夠新才會寫入；verify 會列出被略過的欄位。
+- **依版本產生 policy**：已審計 T3 Code **0.1.11** 與 **0.1.13**。舊版不認得的欄位（T3 Code 遇到不認得的 policy 欄位會拒絕啟動）列在 `baseline.json` 的 `introducedIn`。`apply` 以 `t3` 為準：先用完整 policy 跑 `t3 policy check`，被拒絕時才略過這些欄位；`verify` 在安裝版本支援時一定要求這些鎖定，讀不到 `t3` 版本時回報 `INCOMPLETE`，絕不默默放行。
 - **5 態 Fail-Closed 判定模型**（支援 `--json` / `-Json` 機器可讀報告）：
   - `0` = `VERIFIED`（唯一允許宣告「已生效／安全」的狀態）
   - `10` = `PENDING_RESTART`（磁碟設定正確，但 T3 Code 尚未啟動或尚未重啟載入新設定）
@@ -38,7 +38,7 @@
 
 - **透過 `t3 policy templates` 做到全離線 Schema 漂移偵測**：不只比對版號字串，驗證時會直接請本機 `t3` 吐出內建 ADMX 範本 XML 與 CLI 子命令清單，與 `references/baseline.json` 做結構化差集。即使完全離線，任何新增的 policy 欄位、元件、子命令或未審計小版號更新都會立刻回報 `DRIFT_DETECTED (20)` 並列出精確差集；搭配 `snapshot` 即可一鍵產出審計對照表。
 - **零 DNS、不碰機密的實況查核**：為了避免稽核工具本身向遙測端點送出 DNS 查詢，網路與程序層僅讀取本機作業系統狀態（`ss -H -atnp` 純數字輸出；`/proc/<pid>/environ` 僅讀取 `T3CODE_TELEMETRY_ENABLED` 與 `T3CODE_OTEL_SDK_DISABLED`，絕不讀取 token 或其他環境變數）。`cloudflared` 偵測可穿透 `sudo -u`、`env`、`sh -c`、`bash -lc` 與 `&&`/管線命令，同時不會被 `grep cloudflared` 或編輯器參數誤觸。
-- **寫前預檢與安全退回，不把使用者鎖在門外**：由於不支援的 policy 欄位（例如 v0.1.11 的 `publishAgentActivity`）會讓 T3 Code 直接拒絕啟動，`apply` 寫入前必先對暫存檔跑 `t3 policy check`。若找不到 `t3`，預設會直接中止不寫入未驗證 policy（除非明確加上 `--allow-unvalidated-policy` / `-AllowUnvalidatedPolicy`）；同時會避開 macOS MDM／Windows GPO 衝突，並支援以 `rollback` 逐層退回備份。沒有終端機可輸入密碼時（例如由代理執行 `apply`），`sudo` 會改用 `sudo -n`，需要密碼就立即失敗並附上指示，不會卡住。
+- **寫前預檢與安全退回，不把使用者鎖在門外**：由於不支援的 policy 欄位（例如 v0.1.11 的 `publishAgentActivity`）會讓 T3 Code 直接拒絕啟動，`apply` 寫入前必先對暫存檔跑 `t3 policy check`。若找不到 `t3`，預設會直接中止不寫入未驗證 policy（除非明確加上 `--allow-unvalidated-policy` / `-AllowUnvalidatedPolicy`）；同時會避開 macOS MDM／Windows GPO 衝突，並支援以 `rollback` 逐層退回備份。`sudo` 預設使用 `sudo -n`，需要密碼就立即失敗並附上指示，不會讓代理的 shell（即使在 pty 中）卡住；要自己輸入密碼請先跑 `sudo -v` 或在自己的終端機加上 `--interactive-sudo`。
 - **連測試後門都騙不過自己的 Fail-Closed 防護**：所有測試專用環境變數覆蓋（模擬 `/proc`、`ps`、OS 或衝突路徑）皆鎖在 `T3CODE_LOCKDOWN_TEST_MODE=1` 之後。非測試模式下若環境殘留這些變數會直接被忽略並回報 `INCOMPLETE (30)` 拒發綠燈；即使開啟測試模式，`safeToClaimLocked` 仍強制為 `false`，確保測試 mock 絕不會偽裝成實機 `VERIFIED`。
 - **零外部相依與雙平台 CI**：複製 `t3code-lockdown/` 即可直接跨代理使用，不依賴 `jq` 或第三方套件（Unix 使用 `bash` + 標準庫 `python3`；Windows 原生相容 PowerShell 5.1+／7+）。自動化測試透過 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) 同時在 `ubuntu-latest` 與 `windows-latest` 執行驗證。
 

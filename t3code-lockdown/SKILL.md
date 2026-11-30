@@ -25,15 +25,15 @@ description: Lock down T3 Code on a machine so it stops sending usage telemetry,
   - `limits.previewTunnel = false`（禁止透過 T3 Code 轉發本機 dev server 給遠端裝置）
   - `limits.worktreeLayoutCommands = false`（**0.1.12+**：不執行專案 `t3.json` 裡 `worktreeLayout` 的 `create`／`remove` 本機指令，不論是否核准過；屬於本機指令執行面而非遙測，因此只放在 strict）
   - `settings.enableProviderUpdateChecks = { value: false, locked: true }`（鎖死背景 provider CLI 更新檢查）
-- **依版本產生 policy（`introducedIn`）**：T3 Code 遇到不認得的 policy 欄位會**拒絕啟動**（實測 0.1.11 會拒絕 `agentFeedback.mode` 與 `limits.worktreeLayoutCommands`）。`apply` 會先讀本機 `t3 --version`，只寫入該版本支援的欄位；`verify` 也依同一版本決定期望內容，並以 `policy.version_gated`（INFO）列出被略過的欄位。找不到 `t3` 時（僅在 `--allow-unvalidated-policy` 下）一律略過版本限定欄位。**升級 T3 Code 後請重新跑 `apply`**，否則舊 policy 缺少新鎖定項，`verify` 會回報 `FAIL`。
-- **Agent feedback 與遙測的關係**：依 0.1.13 原始碼，agent feedback 報告是以 `agent.feedback` 事件走同一條使用分析管道送出，遙測關閉（環境變數或 `limits.telemetry=false`）時不會送出；policy 鎖定是額外的縱深防護，避免在本機蒐集報告或被使用者／agent 打開。`verify` 也會檢查 `settings.json` 的 `agentFeedback.mode`：policy 已鎖定時只以 INFO 呈現，未鎖定（如 `--no-policy`）且不是 `off` 則 `FAIL`。
+- **依版本產生 policy（`introducedIn`）**：T3 Code 遇到不認得的 policy 欄位會**拒絕啟動**（實測 0.1.11 會拒絕 `agentFeedback.mode` 與 `limits.worktreeLayoutCommands`）。`apply` 以 `t3` 本身為準：先用含所有欄位的完整 policy 跑 `t3 policy check`，只有被拒絕時才改用略過版本限定欄位的版本再驗一次（日誌會寫明），兩者都被拒絕就中止。`verify` 依本機 `t3 --version` 決定期望內容，並以 `policy.version_gated`（INFO）列出該版本不支援而略過的欄位；**讀不到版本時一律回報 `INCOMPLETE`，絕不默默放寬**。`settings.json` 的 `agentFeedback.mode` 檢查與版本無關，永遠執行。找不到 `t3` 時（僅在 `--allow-unvalidated-policy` 下）會略過版本限定欄位以免舊版無法啟動，verify 同樣回報 `INCOMPLETE`。**升級 T3 Code 後請重新跑 `apply`**，否則舊 policy 缺少新鎖定項，`verify` 會回報 `FAIL`。
+- **Agent feedback 與遙測的關係**：依 0.1.13 原始碼，agent feedback 報告是以 `agent.feedback` 事件走同一條使用分析管道送出，遙測關閉（環境變數或 `limits.telemetry=false`）時不會送出；policy 鎖定是額外的縱深防護，避免在本機蒐集報告或被使用者／agent 打開。`verify` 也會檢查 `settings.json` 的 `agentFeedback.mode`：policy 檔已鎖定**且**執行期確認 running server 載入了同一份 policy（`t3 policy show` 與 `server-runtime.json` 指紋一致）時只以 INFO 呈現；尚未確認載入時回報 `PENDING_RESTART`；policy 沒有鎖定（如 `--no-policy`）且不是 `off` 則 `FAIL`。（`t3 policy settings` 只列出可管理的設定與**預設值**，無法讀出實際生效值，所以改以 policy 指紋作為證據。）
 - **兩者都涵蓋不到的項目**（例如 `publishAgentActivity` 到 0.1.13 仍不在 `t3 policy settings` 可管理清單中，強行寫入會導致 T3 Code 拒絕啟動）：見「手動項目總整理」。
 
 ## Agent 鐵則
 
 - **絕不誤報安全（Fail-Closed）**：只有 `verify` 回傳 `VERIFIED`（exit `0`）時，才能宣告自動化範圍已生效；任何非 `0` 狀態（`PENDING_RESTART`、`DRIFT_DETECTED`、`INCOMPLETE`、`FAIL`）都必須如實回報 verdict、exit code 與每一條未通過／未驗證項目，**禁止只因檔案寫入成功或腳本略過檢查就說「安全」**。
 - 不改防火牆、hosts；未經詢問不 kill／重啟任何程序（需要重啟 T3 Code 時請使用者手動執行）。
-- 需要 sudo／系統管理員時先告知並請使用者提供，不自行繞過。`lockdown.sh` 在沒有 TTY 時（例如 agent 透過非互動 shell 執行）會改用 `sudo -n`：需要密碼就以 `[policy] ABORTED: ... needs sudo ...` 立即中止寫入，不會卡住。此時請使用者在自己的互動式終端機執行同一行 `apply`（或先在同一個終端機 session 跑 `sudo -v`），完成後再由 agent 執行 `verify`。
+- 需要 sudo／系統管理員時先告知並請使用者提供，不自行繞過。`lockdown.sh` **預設一律使用 `sudo -n`**（即使 agent 在 pty 裡執行、stdin 看起來像終端機，也不會卡在密碼提示）：需要密碼就以 `[policy] ABORTED: ... needs sudo ...` 立即中止寫入。此時請使用者在自己的終端機先跑 `sudo -v` 再執行同一行 `apply`，或直接加上 `--interactive-sudo` 讓 sudo 顯示密碼提示；完成後再由 agent 執行 `verify`。Agent 不可自行加上 `--interactive-sudo`。
 - 公司機器先確認使用者同意；所有修改前皆自動備份，腳本不含任何機密或個人資訊。
 - 不要在輸出中貼出 token、auth 檔內容或非必要環境變數。
 
@@ -79,7 +79,7 @@ description: Lock down T3 Code on a machine so it stops sending usage telemetry,
    bash scripts/lockdown.sh apply --profile standard --org "<name>"
    ```
    - 寫入 rc 區塊與 `/etc/t3code/policy.json`（先備份並先跑 `t3 policy check` 預檢），並自動偵測 `/mnt/c/Program Files/T3Code/policy.json` 是否誤存。
-   - 寫 policy 需要 sudo 密碼：agent 從非互動 shell 執行時會以 `sudo -n` 立即失敗（不會卡住），請使用者在 WSL 互動式終端機自行執行這一行。
+   - 寫 policy 需要 sudo 密碼：腳本預設用 `sudo -n`，需要密碼時會立即失敗（不會卡住）。請使用者在 WSL 終端機自行執行這一行並加上 `--interactive-sudo`（或先跑 `sudo -v`）。
    - 剛寫完還沒重啟時，腳本會誠實回傳 `PENDING_RESTART (10)`，這是預期過渡態。
 3. 請使用者**登出 Windows 再登入**（或開新 shell），並**重啟 T3 Code**。
 4. **重啟後執行完整驗證**（必須同時確認 Windows 端與 WSL 端）：
@@ -170,7 +170,7 @@ WSL2 backend 時，手機連的是 WSL 內 server，需確認該 server 可從 t
 
 1. **iOS App**：Diagnostics 兩個開關（Send crash reports / Send connection traces）。
 2. **Publish agent activity**：在 host Settings → Sharing & access 確認關閉（`verify` 會檢視 `settings.json`，但到 0.1.13 仍無法由 `policy.json` 鎖定）。
-3. **Agent feedback**（0.1.12+）：在 host Settings → Labs → Agent feedback 確認為 Off。policy 已鎖定時應顯示受管理；使用 `--no-policy`、MDM，或 WSL 模式只驗了 Windows 端時請人工確認。
+3. **Agent feedback**（0.1.12+）：在 host Settings → Labs → Agent feedback 確認為 Off。policy 已鎖定時應顯示受管理；這台機器沒有套用 policy（例如 `--no-policy` 或 MDM），或 verify 尚未達 `VERIFIED` 時請人工確認。
 4. **app.t3.codes**：無關閉開關，請避免使用。
 
 ## Antigravity 注意
@@ -188,6 +188,6 @@ WSL2 backend 時，手機連的是 WSL 內 server，需確認該 server 可從 t
 | 檔案 | 用途 |
 | --- | --- |
 | `references/baseline.json` | 已審計版本與 commit、Standard/Strict profile、必要環境變數、ADMX policy 與 CLI 子命令基準、`introducedIn` 版本限定欄位、`requiredUserSettingValues` |
-| `scripts/lockdown.sh` | Linux／WSL／macOS：`apply`／`verify`／`rollback`／`snapshot`（支援 `--profile`、`--org`、`--policy-path`、`--no-policy`、`--t3-bin`、`--allow-unvalidated-policy`、`--json`） |
+| `scripts/lockdown.sh` | Linux／WSL／macOS：`apply`／`verify`／`rollback`／`snapshot`（支援 `--profile`、`--org`、`--policy-path`、`--no-policy`、`--t3-bin`、`--allow-unvalidated-policy`、`--interactive-sudo`、`--json`） |
 | `scripts/audit_unix.py` / `audit_lib.py` | Unix 端唯讀稽核、policy 產生與漂移偵測模組（零外部相依 Python 3 stdlib） |
 | `scripts/lockdown.ps1` / `audit_windows.ps1` | Windows：`-Mode Apply\|Verify\|Rollback\|Snapshot`、`-Backend Wsl\|Windows`、`-Profile Standard\|Strict`、`-Organization`、`-T3Bin`、`-AllowUnvalidatedPolicy`、`-CheckWsl`、`-Json` |
