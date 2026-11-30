@@ -84,6 +84,7 @@ def create_mock_t3(
     policy_subcommands: list[str] | None = None,
     reject_policy: bool = False,
     version_output: str | None = None,
+    unknown_keys: list[str] | None = None,
 ) -> Path:
     ver_admx, ver_cli, ver_pol = surfaces_for(version)
     admx_xml = build_admx(admx_policies if admx_policies is not None else ver_admx)
@@ -108,7 +109,7 @@ def create_mock_t3(
         "main_help": main_help,
         "policy_help": policy_help,
         "reject_policy": reject_policy,
-        "unknown_keys": unknown_policy_keys_for(version),
+        "unknown_keys": unknown_keys if unknown_keys is not None else unknown_policy_keys_for(version),
         "version_output": version_output if version_output is not None else f"t3 v{version}",
     }
     cfg_path = dest.parent / f"{dest.name}.cfg.json"
@@ -217,6 +218,7 @@ class LockdownUnixTests(unittest.TestCase):
         version: str = LATEST_AUDITED,
         fingerprint: str = "aabbcc112233",
         proc_env: dict[str, str] | None = None,
+        source: str | None = None,
     ) -> int:
         pid = os.getpid()
         rt = {
@@ -224,7 +226,7 @@ class LockdownUnixTests(unittest.TestCase):
             "pid": pid,
             "serverVersion": version,
             "managedPolicy": {
-                "source": str(self.policy_path),
+                "source": source or str(self.policy_path),
                 "organization": "TestOrg",
                 "fingerprint": fingerprint,
             },
@@ -613,7 +615,7 @@ class LockdownUnixTests(unittest.TestCase):
         for profile in ("standard", "strict"):
             policy_path = self.root / profile / "policy.json"
             t3_bin = create_mock_t3(self.root / f"t3-{profile}", version="0.1.11", show_state="loaded")
-            self._write_live_runtime(version="0.1.11")
+            self._write_live_runtime(version="0.1.11", source=str(policy_path))
             res = self._run("apply", "--profile", profile, "--policy-path", str(policy_path), "--t3-bin", str(t3_bin), "--json")
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             pol = json.loads(policy_path.read_text(encoding="utf-8"))
@@ -731,9 +733,10 @@ class LockdownUnixTests(unittest.TestCase):
         self.assertEqual(pol["settings"]["agentFeedback.mode"], {"value": "off", "locked": True})
         report = json.loads(res.stdout)
         self.assertNotEqual(report["verdict"], "VERIFIED")
+        # Verify asks t3 too: it accepts the full profile, so every lock is expected.
         gated = next(c for c in report["checks"] if c["id"] == "policy.version_gated")
-        self.assertEqual(gated["status"], "INCOMPLETE")
-        self.assertIn("settings.agentFeedback.mode", gated["details"]["unverified"])
+        self.assertEqual(gated["status"], "INFO")
+        self.assertTrue(gated["details"]["t3AcceptsFullProfile"])
 
         # The settings.json check does not depend on the version.
         (self.userdata / "settings.json").write_text(json.dumps({"agentFeedback": {"mode": "on-request"}}), encoding="utf-8")
@@ -741,6 +744,42 @@ class LockdownUnixTests(unittest.TestCase):
         report2 = json.loads(res2.stdout)
         failed = next(c for c in report2["checks"] if c["id"] == "settings.user_file")
         self.assertEqual(failed["status"], "FAIL")
+
+    def test_unknown_version_rejecting_full_profile_is_incomplete(self) -> None:
+        # Version unreadable and t3 rejects the 0.1.12 keys: verify cannot tell which locks apply.
+        t3_bin = create_mock_t3(self.root / "t3", version="0.1.11", show_state="loaded", version_output="t3 (development build)")
+        self._write_live_runtime()
+        res = self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json")
+        report = json.loads(res.stdout)
+        gated = next(c for c in report["checks"] if c["id"] == "policy.version_gated")
+        self.assertEqual(gated["status"], "INCOMPLETE")
+        self.assertIn("settings.agentFeedback.mode", gated["details"]["unverified"])
+        self.assertNotEqual(report["verdict"], "VERIFIED")
+
+    def test_verify_follows_t3_not_version_table(self) -> None:
+        # A 0.1.11 build that accepts the 0.1.12 keys: verify expects the full profile, so a gated policy is drift.
+        old = create_mock_t3(self.root / "t3old", version="0.1.11", show_state="loaded")
+        self._write_live_runtime()
+        self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(old))
+        self.assertNotIn("agentFeedback.mode", json.loads(self.policy_path.read_text(encoding="utf-8")).get("settings", {}))
+        lenient = create_mock_t3(self.root / "t3new", version="0.1.11", show_state="loaded", unknown_keys=[])
+        res = self._run("verify", "--policy-path", str(self.policy_path), "--t3-bin", str(lenient), "--json")
+        report = json.loads(res.stdout)
+        gated = next(c for c in report["checks"] if c["id"] == "policy.version_gated")
+        self.assertEqual(gated["status"], "INFO")
+        self.assertTrue(gated["details"]["t3AcceptsFullProfile"])
+        self.assertEqual(report["verdict"], "FAIL", report["checks"])
+
+    def test_server_loaded_policy_from_other_path(self) -> None:
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")
+        self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin))
+        self._write_live_runtime(source=str(self.root / "elsewhere" / "policy.json"))
+        res = self._run("verify", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json")
+        report = json.loads(res.stdout)
+        item = next(c for c in report["checks"] if c["id"] == "runtime.server_json")
+        self.assertEqual(item["status"], "PENDING_RESTART")
+        self.assertIn("elsewhere", item["message"])
+        self.assertNotEqual(report["verdict"], "VERIFIED")
 
     def test_locked_user_value_needs_loaded_policy(self) -> None:
         t3_bin = create_mock_t3(self.root / "t3", show_state="restart")

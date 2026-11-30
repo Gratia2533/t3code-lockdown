@@ -182,20 +182,40 @@ function Invoke-LockdownVerify {
     elseif ($hasReg) { Add-Check 'conflict.windows_reg' 'static' 'INFO' "Registry/GPO policy present at $RegKey (managed externally)." }
     else { Add-Check 'conflict.windows_reg' 'static' 'PASS' 'No conflicting Windows registry/GPO policy.' }
 
-    # The expected profile follows the installed t3 version (see `introducedIn` in baseline.json).
+    # Which version-gated keys to expect is decided the same way apply decides what to write:
+    # ask t3 itself ('t3 policy check' on the full profile) and only fall back to the
+    # introducedIn table when t3 rejects the full profile.
     $earlyExe = Find-T3Binary -ExplicitBin $T3Bin -HomeDir $T3Home
     $earlyVersion = Get-T3Version -ExePath $earlyExe
-    $policyBaseline = Get-BaselineForVersion -BaselineObj $Baseline -Version $earlyVersion -ForPolicy
-    $ProfileSpecV = $policyBaseline['profiles'][$ProfileKey]
+    $fullAccepted = $null
+    if ($earlyExe) {
+      $fullTmp = Join-Path ([IO.Path]::GetTempPath()) ("t3-lockdown-full-" + [Guid]::NewGuid().ToString('N') + '.json')
+      try {
+        Write-Utf8NoBom -Path $fullTmp -Content (New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $Baseline['profiles'][$ProfileKey] -OrgName 'Local')
+        $fullChk = Invoke-NativeCapture -Exe $earlyExe -Arguments @('policy', 'check', $fullTmp)
+        $fullAccepted = ($fullChk.exitCode -eq 0)
+      } catch { $fullAccepted = $null } finally { Remove-Item -LiteralPath $fullTmp -Force -ErrorAction SilentlyContinue }
+    }
     $omitted = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $earlyVersion
-    if ($omitted.Count -gt 0) {
-      if (-not $earlyVersion) {
-        # Never relax silently: without a readable version these locks cannot be required or ruled out.
-        Add-Check 'policy.version_gated' 'static' 'INCOMPLETE' "Could not read the t3 version, so the version-gated '$ProfileKey' locks ($($omitted -join ', ')) were not verified. Pass -T3Bin pointing to a working t3 and re-run verify." @{ unverified = @($omitted); t3Version = $null }
-      } else {
-        Add-Check 'policy.version_gated' 'static' 'INFO' "Expected '$ProfileKey' policy omits $($omitted -join ', ') for t3 $earlyVersion (this version refuses those keys)." @{ omitted = @($omitted); t3Version = $earlyVersion }
+    if ($fullAccepted -eq $true) {
+      $policyBaseline = $Baseline
+      if ($omitted.Count -gt 0) {
+        $vl = if ($earlyVersion) { $earlyVersion } else { '(version unknown)' }
+        Add-Check 'policy.version_gated' 'static' 'INFO' "t3 $vl accepts the full '$ProfileKey' profile, so every lock is expected (the introducedIn table would have left out $($omitted -join ', '))." @{ t3AcceptsFullProfile = $true; t3Version = $earlyVersion; tableWouldOmit = @($omitted) }
+      }
+    } else {
+      $policyBaseline = Get-BaselineForVersion -BaselineObj $Baseline -Version $earlyVersion -ForPolicy
+      if ($omitted.Count -gt 0) {
+        if (-not $earlyVersion) {
+          # Never relax silently: without a readable version these locks cannot be required or ruled out.
+          $why = if (-not $earlyExe) { 't3 binary not found.' } else { 't3 rejected the full profile and its version could not be read.' }
+          Add-Check 'policy.version_gated' 'static' 'INCOMPLETE' "Could not confirm which version-gated '$ProfileKey' locks this t3 supports ($($omitted -join ', ')): $why Pass -T3Bin pointing to a working t3 and re-run verify." @{ unverified = @($omitted); t3Version = $null; t3AcceptsFullProfile = $fullAccepted }
+        } else {
+          Add-Check 'policy.version_gated' 'static' 'INFO' "t3 $earlyVersion rejected the full '$ProfileKey' profile ('t3 policy check'); expecting it without $($omitted -join ', ') (introducedIn)." @{ omitted = @($omitted); t3Version = $earlyVersion; t3AcceptsFullProfile = $false }
+        }
       }
     }
+    $ProfileSpecV = $policyBaseline['profiles'][$ProfileKey]
     $policyLockedSettings = [ordered]@{}
 
     if (-not $hasFile) {
@@ -337,6 +357,10 @@ function Invoke-LockdownVerify {
             $mpFp = if ($rt.PSObject.Properties['managedPolicy'] -and $rt.managedPolicy) { [string]$rt.managedPolicy.fingerprint } else { '' }
             if ([string]::IsNullOrWhiteSpace($mpFp)) { Add-Check 'runtime.server_json' 'runtime' 'PENDING_RESTART' "Running server (pid $($rt.pid)) has no managedPolicy loaded." }
             elseif ($installedFp -and $mpFp -ne $installedFp) { Add-Check 'runtime.server_json' 'runtime' 'PENDING_RESTART' "Running server fingerprint $mpFp != installed $installedFp." }
+            elseif ($rt.managedPolicy.PSObject.Properties['source'] -and -not [string]::IsNullOrWhiteSpace([string]$rt.managedPolicy.source) -and ([IO.Path]::GetFullPath([string]$rt.managedPolicy.source) -ne [IO.Path]::GetFullPath($PolicyPath))) {
+              # The fingerprint covers policy content only; also require the same file.
+              Add-Check 'runtime.server_json' 'runtime' 'PENDING_RESTART' "Running server (pid $($rt.pid)) loaded a policy from $($rt.managedPolicy.source), not $PolicyPath (restart T3 Code so it reads the expected file)."
+            }
             else { Add-Check 'runtime.server_json' 'runtime' 'PASS' "Running server (pid $($rt.pid), v$runningVersion) loaded policy fingerprint $mpFp." }
           }
         } catch { Add-Check 'runtime.server_json' 'runtime' 'INCOMPLETE' "Failed to parse $($rtPath): $($_.Exception.Message)" }

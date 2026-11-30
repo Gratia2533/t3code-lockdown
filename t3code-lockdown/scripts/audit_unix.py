@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -352,6 +353,9 @@ def _audit_runtime(
                         _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) has no managedPolicy loaded (restart required).")
                     elif installed_fp and mp_fp != installed_fp:
                         _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) loaded stale policy fingerprint {mp_fp} != installed {installed_fp}.")
+                    elif mp_src and args.policy_path and os.path.realpath(str(mp_src)) != os.path.realpath(args.policy_path):
+                        # The fingerprint covers policy content only; also require the same file.
+                        _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) loaded a policy from {mp_src}, not {args.policy_path} (restart T3 Code so it reads the expected file).")
                     else:
                         _add_check(checks, "runtime.server_json", "runtime", "PASS", f"Running server (pid {rt_pid}, v{running_version or '?'}) loaded policy {mp_src} (fingerprint {mp_fp}).")
                 else:
@@ -430,6 +434,21 @@ def _audit_drift(
     return drift
 
 
+def _t3_accepts_full_profile(t3_bin: str, baseline: dict[str, Any], profile: str) -> bool | None:
+    """True/False from `t3 policy check` on the full profile (every version-gated key); None if it cannot run."""
+    doc = build_policy_document(baseline, profile, "Local", all_keys=True)
+    fd, tmp = tempfile.mkstemp(prefix="t3-lockdown-full-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        code, _, _ = run_cmd([t3_bin, "policy", "check", tmp])
+    finally:
+        os.unlink(tmp)
+    if code in (124, 127):
+        return None
+    return code == 0
+
+
 def _confirm_locked_user_values(checks: list[dict[str, Any]]) -> None:
     """An unsafe value in settings.json is only overridden once the running server loaded the policy.
 
@@ -477,35 +496,53 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
             {"ignoredOverrides": overrides},
         )
 
-    # Policy keys a t3 version cannot parse make it refuse to start, so the expected profile follows
-    # the installed t3 version (see `introducedIn` in baseline.json).
+    # Which version-gated keys to expect is decided the same way apply decides what to write:
+    # ask t3 itself (`t3 policy check` on the full profile) and only fall back to the
+    # `introducedIn` table when t3 rejects the full profile.
     early_bin = discover_t3_binary(args.t3_bin, t3_home, args.os_name)
     early_version = None
+    full_accepted: bool | None = None
     if early_bin:
         code, out, err = run_cmd([early_bin, "--version"])
         early_version = parse_version((out or err).strip()) if code == 0 else None
-    policy_baseline = baseline_for_version(baseline, early_version, for_policy=True)
-    omitted = omitted_policy_keys(baseline, args.profile, early_version)
-    if omitted and not args.no_policy:
-        if early_version is None:
-            # Never relax silently: without a readable version these locks cannot be required or ruled out.
-            _add_check(
-                checks,
-                "policy.version_gated",
-                "static",
-                "INCOMPLETE",
-                f"Could not read the t3 version, so the version-gated '{args.profile}' locks ({', '.join(omitted)}) were not verified. Pass --t3-bin pointing to a working t3 and re-run verify.",
-                {"unverified": omitted, "t3Version": None},
-            )
-        else:
+        if not args.no_policy:
+            full_accepted = _t3_accepts_full_profile(early_bin, baseline, args.profile)
+    table_omits = omitted_policy_keys(baseline, args.profile, early_version)
+    if full_accepted:
+        policy_baseline = baseline
+        if table_omits:
             _add_check(
                 checks,
                 "policy.version_gated",
                 "static",
                 "INFO",
-                f"Expected '{args.profile}' policy omits {', '.join(omitted)} for t3 {early_version} (this version refuses those keys).",
-                {"omitted": omitted, "t3Version": early_version},
+                f"t3 {early_version or '(version unknown)'} accepts the full '{args.profile}' profile, so every lock is expected (the introducedIn table would have left out {', '.join(table_omits)}).",
+                {"t3AcceptsFullProfile": True, "t3Version": early_version, "tableWouldOmit": table_omits},
             )
+    else:
+        policy_baseline = baseline_for_version(baseline, early_version, for_policy=True)
+        if table_omits and not args.no_policy:
+            if early_version is None:
+                # Never relax silently: without a readable version these locks cannot be required or ruled out.
+                _add_check(
+                    checks,
+                    "policy.version_gated",
+                    "static",
+                    "INCOMPLETE",
+                    f"Could not confirm which version-gated '{args.profile}' locks this t3 supports ({', '.join(table_omits)}): "
+                    + ("t3 binary not found." if not early_bin else "t3 rejected the full profile and its version could not be read.")
+                    + " Pass --t3-bin pointing to a working t3 and re-run verify.",
+                    {"unverified": table_omits, "t3Version": None, "t3AcceptsFullProfile": full_accepted},
+                )
+            else:
+                _add_check(
+                    checks,
+                    "policy.version_gated",
+                    "static",
+                    "INFO",
+                    f"t3 {early_version} rejected the full '{args.profile}' profile ('t3 policy check'); expecting it without {', '.join(table_omits)} (introducedIn).",
+                    {"omitted": table_omits, "t3Version": early_version, "t3AcceptsFullProfile": False},
+                )
 
     static_env_ok = _audit_static(checks, policy_baseline, args, userdata_dir)
     t3_bin, running_pid, runtime_pid_alive, running_version = _audit_runtime(
