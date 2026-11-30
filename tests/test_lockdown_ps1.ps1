@@ -14,7 +14,7 @@ function Assert-True {
   if (-not $Condition) { throw "ASSERTION FAILED: $Message" }
 }
 
-Write-Host '[1/5] PowerShell AST syntax check...'
+Write-Host '[1/6] PowerShell AST syntax check...'
 foreach ($f in @($Ps1Path, (Join-Path $RepoRoot 't3code-lockdown\scripts\audit_windows.ps1'))) {
   $tokens = $null
   $errors = $null
@@ -29,7 +29,7 @@ $OrigLoc = Get-Location
 Set-Location $TmpDir
 
 try {
-  Write-Host '[2/5] Verify -Backend Wsl without -CheckWsl fails closed (never claims safe)...'
+  Write-Host '[2/6] Verify -Backend Wsl without -CheckWsl fails closed (never claims safe)...'
   $outWsl = & powershell -NoProfile -ExecutionPolicy Bypass -File $Ps1Path -Mode Verify -Backend Wsl -PolicyPath (Join-Path $TmpDir 'nonexistent.json') -Json | Out-String
   $codeWsl = $LASTEXITCODE
   $jsonWsl = $outWsl | ConvertFrom-Json
@@ -37,7 +37,7 @@ try {
   Assert-True ($jsonWsl.safeToClaimLocked -eq $false) 'Expected safeToClaimLocked=false without -CheckWsl'
   Write-Host "      PASS (verdict=$($jsonWsl.verdict), exit=$codeWsl)"
 
-  Write-Host '[3/5] Verify -Backend Windows rejects missing policy...'
+  Write-Host '[3/6] Verify -Backend Windows rejects missing policy...'
   $missingPol = Join-Path $TmpDir 'missing-policy.json'
   $outMiss = & powershell -NoProfile -ExecutionPolicy Bypass -File $Ps1Path -Mode Verify -Backend Windows -PolicyPath $missingPol -T3Home (Join-Path $TmpDir 't3home') -Json | Out-String
   $codeMiss = $LASTEXITCODE
@@ -46,7 +46,7 @@ try {
   Assert-True ($jsonMiss.verdict -eq 'FAIL') "Expected FAIL verdict, got $($jsonMiss.verdict)"
   Write-Host '      PASS'
 
-  Write-Host '[4/5] Verify -Backend Windows detects drift on mock t3.cmd (version 0.1.99)...'
+  Write-Host '[4/6] Verify -Backend Windows detects drift on mock t3.cmd (version 0.1.99)...'
   $t3Home = Join-Path $TmpDir 't3home-drift'
   New-Item -ItemType Directory -Force -Path (Join-Path $t3Home 'userdata') | Out-Null
   $strictPol = Join-Path $TmpDir 'strict-policy.json'
@@ -59,10 +59,12 @@ try {
       webhookTasks        = $false
       browserCookieImport = $false
       previewTunnel       = $false
+      worktreeLayoutCommands = $false
       updates             = [ordered]@{ mode = 'off'; allowNightly = $false }
     }
     settings      = [ordered]@{
       enableProviderUpdateChecks = [ordered]@{ value = $false; locked = $true }
+      'agentFeedback.mode'       = [ordered]@{ value = 'off'; locked = $true }
     }
   }
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -135,7 +137,7 @@ exit /b 0
   Assert-True ($snapJson.diffAgainstBaseline.detected -eq $true) 'Expected snapshot drift detected=true'
   Write-Host '      PASS (Snapshot drift detected)'
 
-  Write-Host '[5/5] Verify -Backend Windows -Profile Strict validates policy content and surfaces drift...'
+  Write-Host '[5/6] Verify -Backend Windows -Profile Strict validates policy content and surfaces drift...'
   $outDrift = & powershell -NoProfile -ExecutionPolicy Bypass -File $Ps1Path -Mode Verify -Backend Windows -Profile Strict -PolicyPath $strictPol -T3Home $t3Home -T3Bin $mockCmd -Json | Out-String
   $jsonDrift = $outDrift | ConvertFrom-Json
   $polCheck = @($jsonDrift.checks | Where-Object { $_.id -eq 'policy.file' })[0]
@@ -145,6 +147,34 @@ exit /b 0
   Assert-True ($driftCheck.status -eq 'DRIFT_DETECTED') "Expected drift.version DRIFT_DETECTED, got $($driftCheck.status) ($($driftCheck.message))"
   Assert-True ($schemaCheck.status -eq 'DRIFT_DETECTED') "Expected drift.policy_schema DRIFT_DETECTED, got $($schemaCheck.status) ($($schemaCheck.message))"
   Assert-True ($jsonDrift.safeToClaimLocked -eq $false) 'Expected safeToClaimLocked=false when drifted'
+  Write-Host '      PASS'
+
+  Write-Host '[6/6] Version-gated policy keys follow the installed t3 version...'
+  . (Join-Path $RepoRoot 't3code-lockdown\scripts\audit_windows.ps1')
+  $baseObj = (Read-Utf8Text $BaselinePath) | ConvertFrom-Json
+  foreach ($v in @('0.1.11', '', $null)) {
+    $spec = (Get-BaselineForVersion -BaselineObj $baseObj -Version $v -ForPolicy)['profiles']['strict']
+    Assert-True (-not $spec['limits'].Contains('worktreeLayoutCommands')) "worktreeLayoutCommands must be omitted for t3 '$v'"
+    Assert-True (-not $spec['settings'].Contains('agentFeedback.mode')) "agentFeedback.mode must be omitted for t3 '$v'"
+    Assert-True ($spec['settings'].Contains('enableProviderUpdateChecks')) "enableProviderUpdateChecks must stay for t3 '$v'"
+  }
+  foreach ($v in @('0.1.13', 'v0.1.14-nightly.20261130.5465')) {
+    $spec = (Get-BaselineForVersion -BaselineObj $baseObj -Version $v -ForPolicy)['profiles']['strict']
+    Assert-True ($spec['limits']['worktreeLayoutCommands'] -eq $false) "worktreeLayoutCommands must be locked for t3 '$v'"
+    Assert-True ($spec['settings']['agentFeedback.mode']['value'] -eq 'off') "agentFeedback.mode must be locked off for t3 '$v'"
+  }
+  $omit = Get-OmittedPolicyKeys -BaselineObj $baseObj -ProfileKey 'standard' -Version '0.1.11'
+  Assert-True (@($omit) -contains 'settings.agentFeedback.mode') 'Expected settings.agentFeedback.mode in omitted keys for 0.1.11'
+  $old = Get-BaselineForVersion -BaselineObj $baseObj -Version '0.1.11'
+  Assert-True (-not $old['admxPolicies'].Contains('WorktreeLayoutCommands')) 'WorktreeLayoutCommands must not be expected from 0.1.11'
+  Assert-True (@($old['cliSubcommands']) -notcontains 'feedback') 'feedback must not be expected from 0.1.11'
+  Assert-True (@($old['policySubcommands']) -notcontains 'settings') 'policy settings must not be expected from 0.1.11'
+  foreach ($v in @($baseObj.auditedVersions)) {
+    $nb = Get-BaselineForVersion -BaselineObj $baseObj -Version $v
+    $snapFake = [ordered]@{ version = $v; admxPolicies = $nb['admxPolicies']; cliSubcommands = @($nb['cliSubcommands']); policySubcommands = @($nb['policySubcommands']) }
+    $d = Compute-Drift -BaselineObj $baseObj -Snap $snapFake -RunningVersion $null
+    Assert-True ($d.detected -eq $false) "Audited version $v surfaces must not report drift"
+  }
   Write-Host '      PASS'
 
   Write-Host 'ALL POWERSHELL TESTS PASSED.'

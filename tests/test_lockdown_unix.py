@@ -25,6 +25,35 @@ def load_baseline() -> dict:
     return json.loads(BASELINE_JSON.read_text(encoding="utf-8"))
 
 
+LATEST_AUDITED = load_baseline()["auditedVersions"][-1]
+
+
+def _vkey(version: str) -> tuple[int, ...]:
+    return tuple(int(x) for x in version.split("-")[0].split(".")[:3])
+
+
+def surfaces_for(version: str) -> tuple[dict[str, list[str]], list[str], list[str]]:
+    """ADMX policies and CLI subcommands a real t3 `version` ships, per baseline `introducedIn`."""
+    baseline = load_baseline()
+    gated = baseline.get("introducedIn", {})
+
+    def has(since: str) -> bool:
+        return _vkey(version) >= _vkey(since)
+
+    admx = {k: v for k, v in baseline["admxPolicies"].items() if has(gated.get("admxPolicies", {}).get(k, "0.0.0"))}
+    cli = [c for c in baseline["cliSubcommands"] if has(gated.get("cliSubcommands", {}).get(c, "0.0.0"))]
+    pol = [c for c in baseline["policySubcommands"] if has(gated.get("policySubcommands", {}).get(c, "0.0.0"))]
+    return admx, cli, pol
+
+
+def unknown_policy_keys_for(version: str) -> list[str]:
+    """Policy keys a real t3 `version` refuses (it will not start on unknown keys)."""
+    gated = load_baseline().get("introducedIn", {})
+    keys = [f"limits.{k}" for k, since in gated.get("policyLimits", {}).items() if _vkey(version) < _vkey(since)]
+    keys += [f"settings.{k}" for k, since in gated.get("policySettings", {}).items() if _vkey(version) < _vkey(since)]
+    return keys
+
+
 def build_admx(policies: dict[str, list[str]]) -> str:
     blocks = []
     for name, elems in sorted(policies.items()):
@@ -45,7 +74,7 @@ def build_admx(policies: dict[str, list[str]]) -> str:
 def create_mock_t3(
     dest: Path,
     *,
-    version: str = "0.1.11",
+    version: str = LATEST_AUDITED,
     fingerprint: str = "aabbcc112233",
     show_state: str = "loaded",
     connect_state: str = "off",
@@ -55,10 +84,10 @@ def create_mock_t3(
     policy_subcommands: list[str] | None = None,
     reject_policy: bool = False,
 ) -> Path:
-    baseline = load_baseline()
-    admx_xml = build_admx(admx_policies if admx_policies is not None else baseline["admxPolicies"])
-    cli_subs = cli_subcommands if cli_subcommands is not None else baseline["cliSubcommands"]
-    pol_subs = policy_subcommands if policy_subcommands is not None else baseline["policySubcommands"]
+    ver_admx, ver_cli, ver_pol = surfaces_for(version)
+    admx_xml = build_admx(admx_policies if admx_policies is not None else ver_admx)
+    cli_subs = cli_subcommands if cli_subcommands is not None else ver_cli
+    pol_subs = policy_subcommands if policy_subcommands is not None else ver_pol
     pid = running_pid if running_pid is not None else os.getpid()
 
     main_help = "USAGE\n  t3 <subcommand>\n\nSUBCOMMANDS\n" + "".join(
@@ -78,6 +107,7 @@ def create_mock_t3(
         "main_help": main_help,
         "policy_help": policy_help,
         "reject_policy": reject_policy,
+        "unknown_keys": unknown_policy_keys_for(version),
     }
     cfg_path = dest.parent / f"{dest.name}.cfg.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -101,6 +131,12 @@ def create_mock_t3(
             if cfg["reject_policy"]:
                 print("ERROR: ManagedPolicyFileError: rejected", file=sys.stderr)
                 sys.exit(1)
+            doc = json.load(open(args[2], encoding="utf-8"))
+            for key in cfg["unknown_keys"]:
+                section, name = key.split(".", 1)
+                if name in (doc.get(section) or {{}}):
+                    print(f"ERROR: ManagedPolicyFileError: {{name!r}} is not a setting this version can manage", file=sys.stderr)
+                    sys.exit(1)
             print(f"Managed by Test ({{args[2]}}, fingerprint {{cfg['fingerprint']}}).")
             sys.exit(0)
         if args[:2] == ["policy", "show"]:
@@ -176,7 +212,7 @@ class LockdownUnixTests(unittest.TestCase):
     def _write_live_runtime(
         self,
         *,
-        version: str = "0.1.11",
+        version: str = LATEST_AUDITED,
         fingerprint: str = "aabbcc112233",
         proc_env: dict[str, str] | None = None,
     ) -> int:
@@ -212,6 +248,8 @@ class LockdownUnixTests(unittest.TestCase):
             env=self._base_env(env_extra),
             capture_output=True,
             text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=120,
         )
 
     def test_standard_apply_pending_then_verified_and_idempotent(self) -> None:
@@ -233,7 +271,8 @@ class LockdownUnixTests(unittest.TestCase):
         self.assertFalse(data["safeToClaimLocked"])
         pol = json.loads(self.policy_path.read_text(encoding="utf-8"))
         self.assertEqual(pol["limits"]["updates"], {"mode": "off", "allowNightly": False})
-        self.assertNotIn("settings", pol)
+        self.assertEqual(pol["settings"], {"agentFeedback.mode": {"value": "off", "locked": True}})
+        self.assertNotIn("worktreeLayoutCommands", pol["limits"])
 
         # 2. Server restarts and loads policy + env -> VERIFIED (0)
         create_mock_t3(self.root / "t3", show_state="loaded")
@@ -288,9 +327,11 @@ class LockdownUnixTests(unittest.TestCase):
         self.assertIs(pol["limits"]["webhookTasks"], False)
         self.assertIs(pol["limits"]["browserCookieImport"], False)
         self.assertIs(pol["limits"]["previewTunnel"], False)
+        self.assertIs(pol["limits"]["worktreeLayoutCommands"], False)
         self.assertEqual(
             pol["settings"]["enableProviderUpdateChecks"], {"value": False, "locked": True}
         )
+        self.assertEqual(pol["settings"]["agentFeedback.mode"], {"value": "off", "locked": True})
 
         # Standard policy fails strict verification
         self._run(
@@ -557,12 +598,100 @@ class LockdownUnixTests(unittest.TestCase):
         self.assertIn("runtime.proc_environ", pending_ids)
 
     def test_snapshot_mode_returns_valid_json(self) -> None:
-        t3_bin = create_mock_t3(self.root / "t3", version="0.1.11")
+        for version in load_baseline()["auditedVersions"]:
+            t3_bin = create_mock_t3(self.root / f"t3-{version}", version=version)
+            res = self._run("snapshot", "--t3-bin", str(t3_bin))
+            self.assertEqual(res.returncode, 0, res.stderr)
+            snap = json.loads(res.stdout)
+            self.assertEqual(snap["version"], version)
+            self.assertFalse(snap["diffAgainstBaseline"]["detected"], snap["diffAgainstBaseline"])
+
+    def test_older_audited_version_gets_compatible_policy(self) -> None:
+        # 0.1.11 refuses agentFeedback.mode and limits.worktreeLayoutCommands, so they must be left out.
+        for profile in ("standard", "strict"):
+            policy_path = self.root / profile / "policy.json"
+            t3_bin = create_mock_t3(self.root / f"t3-{profile}", version="0.1.11", show_state="loaded")
+            self._write_live_runtime(version="0.1.11")
+            res = self._run("apply", "--profile", profile, "--policy-path", str(policy_path), "--t3-bin", str(t3_bin), "--json")
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            pol = json.loads(policy_path.read_text(encoding="utf-8"))
+            self.assertNotIn("worktreeLayoutCommands", pol["limits"])
+            self.assertNotIn("agentFeedback.mode", pol.get("settings", {}))
+            report = json.loads(res.stdout)
+            self.assertEqual(report["verdict"], "VERIFIED")
+            gated = [c for c in report["checks"] if c["id"] == "policy.version_gated"]
+            self.assertEqual(len(gated), 1)
+            self.assertIn("settings.agentFeedback.mode", gated[0]["details"]["omitted"])
+
+    def test_policy_written_for_old_version_fails_after_upgrade(self) -> None:
+        # Policy applied under 0.1.11, then t3 upgraded to 0.1.13: the agent feedback lock is missing.
+        old_bin = create_mock_t3(self.root / "t3-old", version="0.1.11", show_state="loaded")
+        self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(old_bin))
+        new_bin = create_mock_t3(self.root / "t3-new", version="0.1.13", show_state="loaded")
+        self._write_live_runtime(version="0.1.13")
+        res = self._run("verify", "--policy-path", str(self.policy_path), "--t3-bin", str(new_bin), "--json")
+        self.assertEqual(res.returncode, 1, res.stdout)
+        report = json.loads(res.stdout)
+        pol_check = next(c for c in report["checks"] if c["id"] == "policy.file")
+        self.assertEqual(pol_check["status"], "FAIL")
+        self.assertTrue(any("agentFeedback.mode" in m for m in pol_check["details"]["mismatches"]))
+        # Re-applying with the new binary fixes it.
+        res2 = self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(new_bin), "--json")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+
+    def test_new_admx_policy_on_old_version_is_drift(self) -> None:
+        admx, _, _ = surfaces_for("0.1.11")
+        admx = dict(admx)
+        admx["WorktreeLayoutCommands"] = []
+        admx["SomethingNew"] = []
+        t3_bin = create_mock_t3(self.root / "t3", version="0.1.11", admx_policies=admx)
         res = self._run("snapshot", "--t3-bin", str(t3_bin))
-        self.assertEqual(res.returncode, 0, res.stderr)
-        snap = json.loads(res.stdout)
-        self.assertEqual(snap["version"], "0.1.11")
-        self.assertFalse(snap["diffAgainstBaseline"]["detected"])
+        diff = json.loads(res.stdout)["diffAgainstBaseline"]
+        self.assertTrue(diff["schemaChanged"])
+        self.assertIn("WorktreeLayoutCommands", diff["addedPolicies"])
+        self.assertIn("SomethingNew", diff["addedPolicies"])
+
+    def test_agent_feedback_user_setting(self) -> None:
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")
+        self._write_live_runtime()
+        (self.userdata / "settings.json").write_text(json.dumps({"agentFeedback": {"mode": "auto"}}), encoding="utf-8")
+        # Without a policy lock, a non-Off Agent feedback setting fails.
+        res = self._run("apply", "--no-policy", "--t3-bin", str(t3_bin), "--json")
+        report = json.loads(res.stdout)
+        self.assertEqual(res.returncode, 1, res.stdout)
+        failed = next(c for c in report["checks"] if c["id"] == "settings.user_file")
+        self.assertEqual(failed["status"], "FAIL")
+        self.assertEqual(failed["details"]["unsafeValues"], {"agentFeedback.mode": "auto"})
+        self.assertTrue(any("Agent feedback" in m for m in report["manualChecksRequired"]))
+        # With the policy lock in place, the stored value is overridden: reported, not failed.
+        res2 = self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json")
+        self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
+        report2 = json.loads(res2.stdout)
+        self.assertTrue(any(c["id"] == "settings.user_values_locked" and c["status"] == "INFO" for c in report2["checks"]))
+
+    def test_noninteractive_sudo_fails_fast_instead_of_hanging(self) -> None:
+        fake_sudo = self.root / "fake-sudo"
+        fake_sudo.write_text(
+            "#!/usr/bin/env bash\n"
+            'if [ "$1" = "-n" ]; then echo "sudo: a password is required" >&2; exit 1; fi\n'
+            "sleep 600\n",
+            encoding="utf-8",
+        )
+        fake_sudo.chmod(0o755)
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")
+        res = self._run(
+            "apply",
+            "--policy-path",
+            str(self.policy_path),
+            "--t3-bin",
+            str(t3_bin),
+            "--json",
+            env_extra={"T3CODE_NO_SUDO": "0", "T3CODE_SUDO_BIN": str(fake_sudo)},
+        )
+        self.assertFalse(self.policy_path.exists())
+        report = json.loads(res.stdout)
+        self.assertEqual(report["verdict"], "FAIL")
+        self.assertTrue(any("needs sudo" in a and "interactive terminal" in a for a in report["appliedActions"]))
 
     def test_rollback_steps_back_and_preserves_user_rc(self) -> None:
         t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")
