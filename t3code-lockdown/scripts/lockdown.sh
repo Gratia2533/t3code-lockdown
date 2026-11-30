@@ -14,6 +14,7 @@
 #   30 = INCOMPLETE      (required verification dependency or t3 binary unavailable)
 #
 # Idempotent. Backs up every file before modifying it. Never touches firewall/hosts/processes.
+# Writing the policy needs sudo. Without a terminal, sudo runs as 'sudo -n' and apply fails fast.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -26,7 +27,7 @@ if [ $# -gt 0 ]; then
   case "$1" in
     apply|verify|rollback|snapshot) MODE="$1"; shift ;;
     -h|--help)
-      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
   esac
@@ -57,7 +58,7 @@ while [ $# -gt 0 ]; do
     --t3-bin)                   need_arg "$@"; T3_BIN_ARG="$2"; shift 2 ;;
     --json)                     AS_JSON=1; shift ;;
     -h|--help)
-      sed -n '2,16p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -88,14 +89,37 @@ TS="$(date +%Y%m%d-%H%M%S)"
 BEGIN="# >>> t3code-lockdown >>>"
 END="# <<< t3code-lockdown <<<"
 
+# sudo is only needed for the policy file. Without a terminal to type a password into, plain
+# `sudo` waits forever (for example when an agent runs this script), so use `sudo -n` there and
+# fail with an instruction instead of hanging.
 SUDO=""
+SUDO_BIN="sudo"
+if [ "$TEST_MODE" = "1" ] && [ -n "${T3CODE_SUDO_BIN:-}" ]; then
+  SUDO_BIN="$T3CODE_SUDO_BIN"
+fi
 if [ "$(id -u)" -ne 0 ]; then
   if [ "$TEST_MODE" = "1" ] && [ "${T3CODE_NO_SUDO:-0}" = "1" ]; then
     SUDO=""
+  elif [ -t 0 ]; then
+    SUDO="$SUDO_BIN"
   else
-    SUDO="sudo"
+    SUDO="$SUDO_BIN -n"
   fi
 fi
+
+# Returns 0 when privileged commands can run now; otherwise logs why and returns 1.
+ensure_sudo() {
+  [ -z "$SUDO" ] && return 0
+  case "$SUDO" in
+    *" -n") ;;
+    *) return 0 ;;
+  esac
+  if $SUDO true >/dev/null 2>&1; then
+    return 0
+  fi
+  log_action "[policy] ABORTED: writing $POLICY_PATH needs sudo, but sudo wants a password and there is no terminal to type it in (not written). Run this script yourself in an interactive terminal, or run 'sudo -v' in the same terminal session first."
+  return 1
+}
 
 ACTIONS_FILE=""
 cleanup() {
@@ -272,12 +296,16 @@ apply_policy() {
     fi
   fi
 
-  local tmp t3_bin
+  local tmp t3_bin t3_version=""
+  # Policy keys depend on the installed t3 version: older versions refuse keys they do not know.
+  t3_bin="$(discover_t3_for_apply || true)"
+  if [ -n "$t3_bin" ]; then
+    t3_version="$("$t3_bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[-+A-Za-z0-9._]*' | head -n1 || true)"
+  fi
   tmp="$(mktemp)"
-  python3 "$AUDIT_HELPER" generate-policy --baseline "$BASELINE_PATH" --profile "$PROFILE" --org "$ORG" > "$tmp"
+  python3 "$AUDIT_HELPER" generate-policy --baseline "$BASELINE_PATH" --profile "$PROFILE" --org "$ORG" --t3-version "$t3_version" > "$tmp"
 
   # Pre-validate policy with t3 CLI before deploying so we never write a startup-breaking policy.
-  t3_bin="$(discover_t3_for_apply || true)"
   if [ -n "$t3_bin" ]; then
     if ! "$t3_bin" policy check "$tmp" >/dev/null 2>&1; then
       log_action "[policy] ABORTED: 't3 policy check' rejected generated '$PROFILE' policy (not written)"
@@ -298,6 +326,10 @@ apply_policy() {
     return 0
   fi
 
+  if ! ensure_sudo; then
+    rm -f "$tmp"
+    return 1
+  fi
   $SUDO mkdir -p "$(dirname "$POLICY_PATH")"
   if [ -f "$POLICY_PATH" ]; then
     $SUDO cp -p "$POLICY_PATH" "$POLICY_PATH.bak-$TS"
@@ -360,6 +392,10 @@ rollback() {
   fi
 
   if [ "$NO_POLICY" = 0 ] && [ -n "$POLICY_PATH" ] && [ -f "$POLICY_PATH" ]; then
+    if ! ensure_sudo; then
+      echo "[policy] rollback of $POLICY_PATH skipped (sudo unavailable without a terminal)" >&2
+      return 1
+    fi
     latest=""
     for bak in "$POLICY_PATH".bak-*; do
       [ -e "$bak" ] || continue

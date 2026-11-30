@@ -39,6 +39,93 @@ function ConvertTo-Hashtable {
   return $InputObject
 }
 
+function ConvertTo-VersionKey {
+  # '0.1.13' / 'v0.1.14-nightly.X' -> [version]0.1.14 ; pre-release suffixes are ignored on purpose.
+  param([string]$Version)
+  if ([string]::IsNullOrWhiteSpace($Version)) { return $null }
+  if ($Version.Trim() -match '^v?(\d+)\.(\d+)\.(\d+)') { return New-Object System.Version ([int]$Matches[1]), ([int]$Matches[2]), ([int]$Matches[3]) }
+  return $null
+}
+
+function Test-VersionHas {
+  # True when t3 $Version is known and at least the version that introduced an item.
+  param([string]$Introduced, [string]$Version)
+  $have = ConvertTo-VersionKey $Version
+  $need = ConvertTo-VersionKey $Introduced
+  if ($null -eq $have -or $null -eq $need) { return $false }
+  return ($have -ge $need)
+}
+
+function Get-BaselineForVersion {
+  <#
+  Copy of the baseline narrowed to what t3 $Version supports (see `introducedIn` in baseline.json).
+  -ForPolicy: drop policy keys an older or unknown version cannot parse (T3 Code refuses to start on them).
+  Otherwise: drop CLI/ADMX surfaces an older version does not have; an unknown version keeps everything.
+  #>
+  param($BaselineObj, [string]$Version, [switch]$ForPolicy)
+  $b = ConvertTo-Hashtable $BaselineObj
+  $gated = if ($b.Contains('introducedIn') -and $b['introducedIn']) { $b['introducedIn'] } else { [ordered]@{} }
+  if ($ForPolicy) {
+    foreach ($profName in @($b['profiles'].Keys)) {
+      $prof = $b['profiles'][$profName]
+      foreach ($pair in @(@('policyLimits', 'limits'), @('policySettings', 'settings'))) {
+        if (-not $gated.Contains($pair[0]) -or -not $prof.Contains($pair[1]) -or $null -eq $prof[$pair[1]]) { continue }
+        foreach ($k in @($gated[$pair[0]].Keys)) {
+          if (-not (Test-VersionHas -Introduced $gated[$pair[0]][$k] -Version $Version) -and $prof[$pair[1]].Contains($k)) { $prof[$pair[1]].Remove($k) }
+        }
+      }
+    }
+    if ($gated.Contains('userSettings') -and $b.Contains('requiredUserSettingValues') -and $b['requiredUserSettingValues']) {
+      foreach ($k in @($gated['userSettings'].Keys)) {
+        if (-not (Test-VersionHas -Introduced $gated['userSettings'][$k] -Version $Version) -and $b['requiredUserSettingValues'].Contains($k)) { $b['requiredUserSettingValues'].Remove($k) }
+      }
+    }
+    return $b
+  }
+  if ($null -eq (ConvertTo-VersionKey $Version)) { return $b }
+  if ($gated.Contains('admxPolicies')) {
+    foreach ($k in @($gated['admxPolicies'].Keys)) {
+      if (-not (Test-VersionHas -Introduced $gated['admxPolicies'][$k] -Version $Version) -and $b['admxPolicies'].Contains($k)) { $b['admxPolicies'].Remove($k) }
+    }
+  }
+  foreach ($field in @('cliSubcommands', 'policySubcommands')) {
+    if (-not $gated.Contains($field)) { continue }
+    $drop = @($gated[$field].Keys | Where-Object { -not (Test-VersionHas -Introduced $gated[$field][$_] -Version $Version) })
+    if ($drop.Count -gt 0) { $b[$field] = @($b[$field] | Where-Object { $drop -notcontains $_ }) }
+  }
+  return $b
+}
+
+function Get-OmittedPolicyKeys {
+  param($BaselineObj, [string]$ProfileKey, [string]$Version)
+  $full = (ConvertTo-Hashtable $BaselineObj)['profiles'][$ProfileKey]
+  $narrow = (Get-BaselineForVersion -BaselineObj $BaselineObj -Version $Version -ForPolicy)['profiles'][$ProfileKey]
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($sec in @('limits', 'settings')) {
+    if (-not $full.Contains($sec) -or $null -eq $full[$sec]) { continue }
+    foreach ($k in $full[$sec].Keys) { if (-not $narrow[$sec].Contains($k)) { $out.Add("$sec.$k") } }
+  }
+  return ,$out.ToArray()
+}
+
+function Get-DottedValue {
+  param($Tree, [string]$Path)
+  $cur = $Tree
+  foreach ($seg in $Path.Split('.')) {
+    if (-not ($cur -is [System.Collections.IDictionary]) -or -not $cur.Contains($seg)) { return $null }
+    $cur = $cur[$seg]
+  }
+  return $cur
+}
+
+function Get-T3Version {
+  param([string]$ExePath)
+  if ([string]::IsNullOrWhiteSpace($ExePath)) { return $null }
+  $res = Invoke-NativeCapture -Exe $ExePath -Arguments @('--version')
+  if ($res.exitCode -ne 0) { return $null }
+  return Parse-VersionString $res.output.Trim()
+}
+
 function New-PolicyJson {
   param($BaselineObj, $ProfileSpecObj, [string]$OrgName)
   $obj = [ordered]@{
@@ -57,6 +144,7 @@ function Compare-DeepSubset {
   $mismatches = New-Object System.Collections.Generic.List[string]
   if ($Expected -is [System.Collections.IDictionary]) {
     $actDict = ConvertTo-Hashtable $Actual
+    if ($null -eq $actDict) { $actDict = [ordered]@{} }  # report each missing key by name
     if (-not ($actDict -is [System.Collections.IDictionary])) {
       $mismatches.Add("$($Prefix): expected object")
       return ,$mismatches.ToArray()
@@ -197,6 +285,8 @@ function Get-T3Snapshot {
 function Compute-Drift {
   param($BaselineObj, $Snap, [string]$RunningVersion)
   $audited = @($BaselineObj.auditedVersions)
+  # Compare against the surfaces this installed version is expected to have (see `introducedIn`).
+  $BaselineObj = Get-BaselineForVersion -BaselineObj $BaselineObj -Version $Snap.version
   $verDrift = New-Object System.Collections.Generic.List[string]
   if ($Snap.version -and ($audited -notcontains $Snap.version)) { $verDrift.Add("installed=$($Snap.version)") }
   if ($RunningVersion -and ($audited -notcontains $RunningVersion)) { $verDrift.Add("running=$RunningVersion") }

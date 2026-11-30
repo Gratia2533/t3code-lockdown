@@ -55,6 +55,7 @@ $VerdictPriority = @{ 'VERIFIED' = 0; 'PENDING_RESTART' = 1; 'INCOMPLETE' = 2; '
 $ManualChecks = @(
   'iOS app: Settings -> About T3 Code -> Diagnostics -> disable Send crash reports & Send connection traces.',
   'Host app: Settings -> Sharing & access -> confirm Publish agent activity is OFF.',
+  'Host app (T3 Code 0.1.12+): Settings -> Labs -> Agent feedback should read Off (locked by the policy; check by hand for -Backend Wsl until the WSL side is verified).',
   'Browser: avoid app.t3.codes hosted web client (use local desktop or Tailscale directly).'
 )
 
@@ -92,11 +93,16 @@ function Set-WindowsPolicy {
   if (Test-Path $RegKey) { Log-Action "[policy] SKIPPED: registry/GPO policy already exists at $RegKey (coexistence breaks T3 Code startup)"; return }
   if (-not $IsAdmin) { Log-Action '[policy] WARNING: not elevated; re-run in Administrator PowerShell to write Windows policy'; return }
 
-  $expectedJson = New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $ProfileSpec -OrgName $Organization
+  # Policy keys depend on the installed t3 version: older versions refuse keys they do not know.
+  $exe = Find-T3Binary -ExplicitBin $T3Bin -HomeDir $T3Home
+  $t3Version = Get-T3Version -ExePath $exe
+  $versionSpec = (Get-BaselineForVersion -BaselineObj $Baseline -Version $t3Version -ForPolicy)['profiles'][$ProfileKey]
+  $omitted = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $t3Version
+  if ($omitted.Count -gt 0) { Log-Action "[policy] t3 $(if ($t3Version) { $t3Version } else { 'version unknown' }): leaving out $($omitted -join ', ') (older or unknown versions refuse them)" }
+  $expectedJson = New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $versionSpec -OrgName $Organization
   $tmpFile = Join-Path ([IO.Path]::GetTempPath()) ("t3-policy-" + [Guid]::NewGuid().ToString('N') + '.json')
   Write-Utf8NoBom -Path $tmpFile -Content $expectedJson
   try {
-    $exe = Find-T3Binary -ExplicitBin $T3Bin -HomeDir $T3Home
     if ($exe) {
       $chk = Invoke-NativeCapture -Exe $exe -Arguments @('policy', 'check', $tmpFile)
       if ($chk.exitCode -ne 0) { Log-Action "[policy] ABORTED: 't3 policy check' rejected generated '$ProfileKey' policy (not written)"; return }
@@ -162,6 +168,17 @@ function Invoke-LockdownVerify {
     elseif ($hasReg) { Add-Check 'conflict.windows_reg' 'static' 'INFO' "Registry/GPO policy present at $RegKey (managed externally)." }
     else { Add-Check 'conflict.windows_reg' 'static' 'PASS' 'No conflicting Windows registry/GPO policy.' }
 
+    # The expected profile follows the installed t3 version (see `introducedIn` in baseline.json).
+    $earlyExe = Find-T3Binary -ExplicitBin $T3Bin -HomeDir $T3Home
+    $earlyVersion = Get-T3Version -ExePath $earlyExe
+    $policyBaseline = Get-BaselineForVersion -BaselineObj $Baseline -Version $earlyVersion -ForPolicy
+    $ProfileSpecV = $policyBaseline['profiles'][$ProfileKey]
+    $omitted = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $earlyVersion
+    if ($omitted.Count -gt 0) {
+      Add-Check 'policy.version_gated' 'static' 'INFO' "Expected '$ProfileKey' policy omits $($omitted -join ', ') for t3 $(if ($earlyVersion) { $earlyVersion } else { 'version unknown' }) (older or unknown versions refuse those keys)." @{ omitted = @($omitted); t3Version = $earlyVersion }
+    }
+    $policyLockedSettings = [ordered]@{}
+
     if (-not $hasFile) {
       Add-Check 'policy.file' 'static' 'FAIL' "Policy file missing: $PolicyPath"
     } else {
@@ -170,10 +187,15 @@ function Invoke-LockdownVerify {
         $mismatches = New-Object System.Collections.Generic.List[string]
         if ([int]$pObj.schemaVersion -ne [int]$Baseline.policySchemaVersion) { $mismatches.Add("schemaVersion: expected $($Baseline.policySchemaVersion), got $($pObj.schemaVersion)") }
         if ([string]::IsNullOrWhiteSpace([string]$pObj.organization)) { $mismatches.Add('organization: must be non-empty') }
-        foreach ($m in (Compare-DeepSubset -Actual $pObj.limits -Expected $ProfileSpec['limits'] -Prefix 'limits')) { $mismatches.Add($m) }
-        if ($ProfileSpec.Contains('settings') -and $ProfileSpec['settings'] -and $ProfileSpec['settings'].Count -gt 0) {
-          $actSettings = if ($pObj.PSObject.Properties['settings']) { $pObj.settings } else { $null }
-          foreach ($m in (Compare-DeepSubset -Actual $actSettings -Expected $ProfileSpec['settings'] -Prefix 'settings')) { $mismatches.Add($m) }
+        $actSettings = if ($pObj.PSObject.Properties['settings']) { $pObj.settings } else { $null }
+        if ($null -ne $actSettings) {
+          foreach ($prop in $actSettings.PSObject.Properties) {
+            if ($prop.Value -and $prop.Value.PSObject.Properties['locked'] -and $prop.Value.locked -eq $true) { $policyLockedSettings[$prop.Name] = $prop.Value.value }
+          }
+        }
+        foreach ($m in (Compare-DeepSubset -Actual $pObj.limits -Expected $ProfileSpecV['limits'] -Prefix 'limits')) { $mismatches.Add($m) }
+        if ($ProfileSpecV.Contains('settings') -and $ProfileSpecV['settings'] -and $ProfileSpecV['settings'].Count -gt 0) {
+          foreach ($m in (Compare-DeepSubset -Actual $actSettings -Expected $ProfileSpecV['settings'] -Prefix 'settings')) { $mismatches.Add($m) }
         }
         if ($mismatches.Count -gt 0) { Add-Check 'policy.file' 'static' 'FAIL' "Policy content does not satisfy '$ProfileKey' profile: $PolicyPath" @{ mismatches = @($mismatches.ToArray()) } }
         else { Add-Check 'policy.file' 'static' 'PASS' "Policy content satisfies '$ProfileKey' profile: $PolicyPath" }
@@ -188,7 +210,17 @@ function Invoke-LockdownVerify {
         $uSet = ConvertTo-Hashtable ((Read-Utf8Text $settingsPath) | ConvertFrom-Json)
         $badAlways = @($Baseline.forbiddenUserSettings.always | Where-Object { $uSet.Contains($_) -and $uSet[$_] -eq $true })
         $badStrict = @($Baseline.forbiddenUserSettings.strictOnly | Where-Object { $uSet.Contains($_) -and $uSet[$_] -eq $true })
-        if ($badAlways.Count -gt 0) { Add-Check 'settings.user_file' 'static' 'FAIL' "Privacy-sensitive setting enabled in $($settingsPath): $($badAlways -join ', ')" }
+        $badValues = [ordered]@{}
+        $lockedValues = [ordered]@{}
+        $reqValues = if ($policyBaseline.Contains('requiredUserSettingValues') -and $policyBaseline['requiredUserSettingValues']) { $policyBaseline['requiredUserSettingValues'] } else { [ordered]@{} }
+        foreach ($path in $reqValues.Keys) {
+          $have = Get-DottedValue -Tree $uSet -Path $path
+          if ($null -eq $have -or $have -eq $reqValues[$path]) { continue }
+          if ($policyLockedSettings.Contains($path) -and $policyLockedSettings[$path] -eq $reqValues[$path]) { $lockedValues[$path] = $have } else { $badValues[$path] = $have }
+        }
+        if ($lockedValues.Count -gt 0) { Add-Check 'settings.user_values_locked' 'static' 'INFO' "settings.json stores $(($lockedValues.Keys | ForEach-Object { "$_='$($lockedValues[$_])'" }) -join ', '), but the policy locks it to the safe value." @{ stored = $lockedValues } }
+        $badAll = @($badAlways) + @($badValues.Keys | ForEach-Object { "$_='$($badValues[$_])'" })
+        if ($badAll.Count -gt 0) { Add-Check 'settings.user_file' 'static' 'FAIL' "Privacy-sensitive setting enabled in $($settingsPath): $($badAll -join ', ')" @{ enabled = @($badAlways); unsafeValues = $badValues } }
         elseif ($ProfileKey -eq 'strict' -and $badStrict.Count -gt 0) { Add-Check 'settings.user_file' 'static' 'FAIL' "Strict-profile forbidden setting enabled in $($settingsPath): $($badStrict -join ', ')" }
         else { Add-Check 'settings.user_file' 'static' 'PASS' "User settings clean: $settingsPath" }
       } catch {

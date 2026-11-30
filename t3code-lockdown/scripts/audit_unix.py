@@ -21,17 +21,21 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from audit_lib import (  # noqa: E402
     active_test_overrides,
+    baseline_for_version,
     build_policy_document,
     capture_snapshot,
     compute_drift,
     deep_subset_check,
     discover_t3_binary,
+    get_dotted,
     inspect_forbidden_processes,
     inspect_server_sockets,
     is_test_mode,
     is_wsl,
     load_baseline,
+    omitted_policy_keys,
     parse_env_assignments,
+    parse_version,
     pid_is_alive,
     read_proc_env_selected,
     run_cmd,
@@ -49,6 +53,7 @@ VERDICT_PRIORITY = {
 MANUAL_CHECKS = [
     "iOS app: Settings -> About T3 Code -> Diagnostics -> disable Send crash reports & Send connection traces.",
     "Host app: Settings -> Sharing & access -> confirm Publish agent activity is OFF.",
+    "Host app (T3 Code 0.1.12+): Settings -> Labs -> Agent feedback should read Off (locked by the policy; check by hand with --no-policy).",
     "Browser: avoid app.t3.codes hosted web client (use local desktop or Tailscale directly).",
 ]
 
@@ -171,6 +176,7 @@ def _audit_static(
         else:
             _add_check(checks, "conflict.wsl_windows_policy", "static", "PASS", f"WSL check: no Windows policy file at {win_policy}.")
 
+    policy_locked_settings: dict[str, Any] = {}
     if args.no_policy:
         _add_check(checks, "policy.file", "static", "INFO", "Policy file check skipped (--no-policy).")
     elif not args.policy_path:
@@ -193,6 +199,12 @@ def _audit_static(
             _add_check(checks, "policy.file", "static", "FAIL", f"Policy file is not valid JSON: {exc}")
         else:
             spec = baseline["profiles"][profile]
+            if isinstance(policy_doc.get("settings"), dict):
+                policy_locked_settings = {
+                    k: v.get("value")
+                    for k, v in policy_doc["settings"].items()
+                    if isinstance(v, dict) and v.get("locked") is True
+                }
             mismatches_p: list[str] = []
             if policy_doc.get("schemaVersion") != baseline["policySchemaVersion"]:
                 mismatches_p.append(f"schemaVersion: expected {baseline['policySchemaVersion']}, got {policy_doc.get('schemaVersion')}")
@@ -215,10 +227,23 @@ def _audit_static(
         except Exception as exc:
             _add_check(checks, "settings.user_file", "static", "INCOMPLETE", f"Unable to parse {settings_path}: {exc}")
         else:
+            bad_values: dict[str, Any] = {}
+            locked_values: dict[str, Any] = {}
+            for path, want in (baseline.get("requiredUserSettingValues") or {}).items():
+                have = get_dotted(user_settings, path)
+                if have is None or have == want:
+                    continue
+                if policy_locked_settings.get(path) == want:
+                    locked_values[path] = have
+                else:
+                    bad_values[path] = have
+            if locked_values:
+                _add_check(checks, "settings.user_values_locked", "static", "INFO", f"settings.json stores {', '.join(f'{k}={v!r}' for k, v in locked_values.items())}, but the policy locks it to the safe value.", {"stored": locked_values})
             bad_always = [k for k in baseline["forbiddenUserSettings"]["always"] if user_settings.get(k) is True]
             bad_strict = [k for k in baseline["forbiddenUserSettings"]["strictOnly"] if user_settings.get(k) is True]
-            if bad_always:
-                _add_check(checks, "settings.user_file", "static", "FAIL", f"Privacy-sensitive setting enabled in {settings_path}: {', '.join(bad_always)}", {"enabled": bad_always})
+            if bad_always or bad_values:
+                enabled = bad_always + [f"{k}={v!r}" for k, v in bad_values.items()]
+                _add_check(checks, "settings.user_file", "static", "FAIL", f"Privacy-sensitive setting enabled in {settings_path}: {', '.join(enabled)}", {"enabled": bad_always, "unsafeValues": bad_values})
             elif profile == "strict" and bad_strict:
                 _add_check(checks, "settings.user_file", "static", "FAIL", f"Strict-profile forbidden setting enabled in {settings_path}: {', '.join(bad_strict)}", {"enabled": bad_strict})
             else:
@@ -434,7 +459,26 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
             {"ignoredOverrides": overrides},
         )
 
-    static_env_ok = _audit_static(checks, baseline, args, userdata_dir)
+    # Policy keys a t3 version cannot parse make it refuse to start, so the expected profile follows
+    # the installed t3 version (see `introducedIn` in baseline.json).
+    early_bin = discover_t3_binary(args.t3_bin, t3_home, args.os_name)
+    early_version = None
+    if early_bin:
+        code, out, err = run_cmd([early_bin, "--version"])
+        early_version = parse_version((out or err).strip()) if code == 0 else None
+    policy_baseline = baseline_for_version(baseline, early_version, for_policy=True)
+    omitted = omitted_policy_keys(baseline, args.profile, early_version)
+    if omitted and not args.no_policy:
+        _add_check(
+            checks,
+            "policy.version_gated",
+            "static",
+            "INFO",
+            f"Expected '{args.profile}' policy omits {', '.join(omitted)} for t3 {early_version or 'version unknown'} (older or unknown versions refuse those keys).",
+            {"omitted": omitted, "t3Version": early_version},
+        )
+
+    static_env_ok = _audit_static(checks, policy_baseline, args, userdata_dir)
     t3_bin, running_pid, runtime_pid_alive, running_version = _audit_runtime(
         checks, baseline, args, t3_home, userdata_dir, static_env_ok
     )
@@ -491,7 +535,7 @@ def build_next_steps(verdict: str) -> list[str]:
     if verdict == "VERIFIED":
         return [
             "All automated lockdown, runtime, and drift checks passed.",
-            "Confirm the manual-only items (iOS Diagnostics, Publish agent activity, avoid app.t3.codes).",
+            "Confirm the manual-only items (iOS Diagnostics, Publish agent activity, Agent feedback, avoid app.t3.codes).",
         ]
     steps = {
         "FAIL": "Fix all [FAIL] items above before claiming lockdown is active, then re-run verify.",
@@ -556,6 +600,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--baseline", required=True)
     p_gen.add_argument("--profile", default="standard")
     p_gen.add_argument("--org", default="Local")
+    p_gen.add_argument("--t3-version", default="")
 
     p_env = sub.add_parser("check-env-file")
     p_env.add_argument("--baseline", required=True)
@@ -584,7 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "generate-policy":
-        doc = build_policy_document(load_baseline(args.baseline), args.profile, args.org)
+        doc = build_policy_document(load_baseline(args.baseline), args.profile, args.org, args.t3_version or None)
         print(json.dumps(doc, indent=2, ensure_ascii=False))
         return 0
 

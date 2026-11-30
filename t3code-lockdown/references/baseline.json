@@ -1,9 +1,13 @@
 {
-  "baselineSchemaVersion": 1,
-  "auditedAt": "2026-11-26",
-  "auditedCommit": "b6869fad",
+  "baselineSchemaVersion": 2,
+  "auditedAt": "2026-11-30",
+  "auditedCommits": {
+    "0.1.11": "b6869fad",
+    "0.1.13": "bc0f04da"
+  },
   "auditedVersions": [
-    "0.1.11"
+    "0.1.11",
+    "0.1.13"
   ],
   "policySchemaVersion": 1,
   "requiredEnv": {
@@ -12,7 +16,7 @@
   },
   "profiles": {
     "standard": {
-      "description": "Blocks usage telemetry, T3 Connect, and auto/nightly updates while keeping Tailscale remote access usable.",
+      "description": "Blocks usage telemetry, T3 Connect, auto/nightly updates, and agent feedback reports while keeping Tailscale remote access usable.",
       "limits": {
         "telemetry": false,
         "connect": false,
@@ -21,16 +25,22 @@
           "allowNightly": false
         }
       },
-      "settings": {}
+      "settings": {
+        "agentFeedback.mode": {
+          "value": "off",
+          "locked": true
+        }
+      }
     },
     "strict": {
-      "description": "Adds locks on webhook tasks, browser cookie import, preview tunnel, and provider CLI update checks.",
+      "description": "Adds locks on webhook tasks, browser cookie import, preview tunnel, t3.json worktreeLayout commands, and provider CLI update checks.",
       "limits": {
         "telemetry": false,
         "connect": false,
         "webhookTasks": false,
         "browserCookieImport": false,
         "previewTunnel": false,
+        "worktreeLayoutCommands": false,
         "updates": {
           "mode": "off",
           "allowNightly": false
@@ -39,6 +49,10 @@
       "settings": {
         "enableProviderUpdateChecks": {
           "value": false,
+          "locked": true
+        },
+        "agentFeedback.mode": {
+          "value": "off",
           "locked": true
         }
       }
@@ -51,6 +65,9 @@
     "strictOnly": [
       "enableProviderUpdateChecks"
     ]
+  },
+  "requiredUserSettingValues": {
+    "agentFeedback.mode": "off"
   },
   "forbiddenProcesses": [
     "cloudflared"
@@ -103,7 +120,8 @@
       "UpdatesFeedUrl",
       "UpdatesMode"
     ],
-    "WebhookTasks": []
+    "WebhookTasks": [],
+    "WorktreeLayoutCommands": []
   },
   "cliSubcommands": [
     "app",
@@ -112,6 +130,7 @@
     "connect",
     "doctor",
     "environment",
+    "feedback",
     "help",
     "install",
     "pair",
@@ -126,11 +145,35 @@
     "triage",
     "uninstall",
     "up",
-    "update"
+    "update",
+    "workflow"
   ],
   "policySubcommands": [
     "check",
+    "settings",
     "show",
     "templates"
-  ]
+  ],
+  "introducedIn": {
+    "_comment": "Baseline entries that older audited versions do not have. Policy keys listed here are omitted from generated/expected policies for older or unknown t3 versions (an older t3 refuses to start on unknown keys); surfaces listed here are not expected from older versions during drift detection.",
+    "policyLimits": {
+      "worktreeLayoutCommands": "0.1.12"
+    },
+    "policySettings": {
+      "agentFeedback.mode": "0.1.12"
+    },
+    "admxPolicies": {
+      "WorktreeLayoutCommands": "0.1.12"
+    },
+    "cliSubcommands": {
+      "feedback": "0.1.12",
+      "workflow": "0.1.12"
+    },
+    "policySubcommands": {
+      "settings": "0.1.12"
+    },
+    "userSettings": {
+      "agentFeedback.mode": "0.1.12"
+    }
+  }
 }
