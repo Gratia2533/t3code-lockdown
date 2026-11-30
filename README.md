@@ -21,8 +21,9 @@ It works with any agent that supports the standard Agent Skills layout (`SKILL.m
 ## Highlights
 
 - **Standard & Strict Profiles**:
-  - `standard` (default): locks `limits.telemetry=false`, `limits.connect=false`, `limits.updates={mode:"off", allowNightly:false}` plus `T3CODE_TELEMETRY_ENABLED=false` and `T3CODE_OTEL_SDK_DISABLED=true`, keeping Tailscale remote access working.
-  - `strict` (`--profile strict` / `-Profile Strict`): additionally locks `limits.webhookTasks=false`, `limits.browserCookieImport=false`, `limits.previewTunnel=false`, and `settings.enableProviderUpdateChecks={value:false, locked:true}`.
+  - `standard` (default): locks `limits.telemetry=false`, `limits.connect=false`, `limits.updates={mode:"off", allowNightly:false}` plus `T3CODE_TELEMETRY_ENABLED=false` and `T3CODE_OTEL_SDK_DISABLED=true`, keeping Tailscale remote access working. On T3 Code 0.1.12+ it also locks Agent feedback off (`settings["agentFeedback.mode"]={value:"off", locked:true}`, which disables `t3 feedback`).
+  - `strict` (`--profile strict` / `-Profile Strict`): additionally locks `limits.webhookTasks=false`, `limits.browserCookieImport=false`, `limits.previewTunnel=false`, and `settings.enableProviderUpdateChecks={value:false, locked:true}`; on 0.1.12+ also `limits.worktreeLayoutCommands=false` (no `t3.json` `worktreeLayout` create/remove commands).
+- **Version-aware policies**: audited against T3 Code **0.1.11** and **0.1.13**. Keys that older releases do not know (T3 Code refuses to start on unknown policy keys) are listed under `introducedIn` in `baseline.json` and are only written when the installed `t3` is new enough; verify reports any omitted key.
 - **Fail-Closed 5-State Verdict Model** (with `--json` / `-Json` output):
   - `0` = `VERIFIED` (only state allowed to claim lockdown is active)
   - `10` = `PENDING_RESTART` (disk config valid, but T3 Code not running or hasn't reloaded policy/env)
@@ -37,7 +38,7 @@ It works with any agent that supports the standard Agent Skills layout (`SKILL.m
 
 - **Offline Schema Drift Detection via `t3 policy templates`**: Instead of checking version strings alone, verification extracts the installed binary's live ADMX policy XML and CLI subcommand tree and diffs them against `references/baseline.json`. Even completely offline, any new policy key, element, subcommand, or unaudited patch bump raises `DRIFT_DETECTED (20)` with an exact diff; `snapshot` dumps a ready-to-audit baseline comparison.
 - **Zero-DNS, Secret-Safe Runtime Inspection**: To prevent the audit itself from leaking DNS queries to telemetry hosts, the network/process layer reads local OS state only (`ss -H -atnp` numeric output; `/proc/<pid>/environ` reads only `T3CODE_TELEMETRY_ENABLED` and `T3CODE_OTEL_SDK_DISABLED`, never tokens or other env vars). Process matching detects `cloudflared` even through wrappers (`sudo -u`, `env`, `sh -c`, `bash -lc`, and `&&`/pipe chains) without false-positiving on `grep cloudflared` or editor arguments.
-- **Pre-Deploy Validation & Safe Rollback**: Because an unsupported policy key (such as `publishAgentActivity` in v0.1.11) causes T3 Code to refuse startup, `apply` pre-validates a temp file with `t3 policy check` before writing. If `t3` is unavailable, `apply` aborts policy writes by default unless `--allow-unvalidated-policy` / `-AllowUnvalidatedPolicy` is explicitly passed. Existing macOS MDM / Windows GPO conflicts are guarded, and `rollback` consumes backups step-by-step so machines can be restored cleanly.
+- **Pre-Deploy Validation & Safe Rollback**: Because an unsupported policy key (such as `publishAgentActivity` in v0.1.11) causes T3 Code to refuse startup, `apply` pre-validates a temp file with `t3 policy check` before writing. If `t3` is unavailable, `apply` aborts policy writes by default unless `--allow-unvalidated-policy` / `-AllowUnvalidatedPolicy` is explicitly passed. Existing macOS MDM / Windows GPO conflicts are guarded, and `rollback` consumes backups step-by-step so machines can be restored cleanly. Without a terminal (for example when an agent runs `apply`), `sudo` runs as `sudo -n`, so a password prompt fails fast with an instruction instead of hanging.
 - **Self-Verifying Fail-Closed Guardrails**: All test-only environment overrides (mock `/proc`, `ps`, OS, or conflict paths) are gated behind `T3CODE_LOCKDOWN_TEST_MODE=1`. Outside test mode, stray override variables are ignored and force `INCOMPLETE (30)`; inside test mode, `safeToClaimLocked` remains `false`, ensuring test mocks can never masquerade as a live host `VERIFIED` result.
 - **Zero-Dependency Portability & Dual-Platform CI**: Copying `t3code-lockdown/` requires no `jq` or third-party packages (`bash` + stdlib `python3` on Unix; native PowerShell 5.1+/7+ on Windows). Automated tests run on both `ubuntu-latest` and `windows-latest` via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
 
@@ -59,12 +60,12 @@ git clone git@github.com:Gratia2533/t3code-lockdown.git
 cp -R t3code-lockdown/t3code-lockdown ~/.agents/skills/t3code-lockdown
 ```
 
-For HTTPS, clone `https://github.com/Gratia2533/t3code-lockdown.git` instead. This is a private repository, so the GitHub account you use needs access.
+For HTTPS, clone `https://github.com/Gratia2533/t3code-lockdown.git` instead.
 
 ## Contents
 
 - `t3code-lockdown/SKILL.md` — skill instructions, fail-closed verdict contract, and Drift Triage Protocol
-- `t3code-lockdown/references/baseline.json` — audited T3 Code version, profile definitions, ADMX schema & CLI subcommand baseline
+- `t3code-lockdown/references/baseline.json` — audited T3 Code versions, profile definitions, ADMX schema & CLI subcommand baseline, and version-gated keys (`introducedIn`)
 - `t3code-lockdown/scripts/lockdown.sh` — Linux / WSL2 / macOS (`apply` / `verify` / `rollback` / `snapshot`)
 - `t3code-lockdown/scripts/audit_unix.py` & `audit_lib.py` — stdlib-only Python 3 audit, policy generation, and drift detection modules
 - `t3code-lockdown/scripts/lockdown.ps1` & `audit_windows.ps1` — Windows PowerShell 5.1+ / 7+ (`Apply` / `Verify` / `Rollback` / `Snapshot`, `-CheckWsl`, `-Json`)
