@@ -83,6 +83,7 @@ def create_mock_t3(
     cli_subcommands: list[str] | None = None,
     policy_subcommands: list[str] | None = None,
     reject_policy: bool = False,
+    version_output: str | None = None,
 ) -> Path:
     ver_admx, ver_cli, ver_pol = surfaces_for(version)
     admx_xml = build_admx(admx_policies if admx_policies is not None else ver_admx)
@@ -108,6 +109,7 @@ def create_mock_t3(
         "policy_help": policy_help,
         "reject_policy": reject_policy,
         "unknown_keys": unknown_policy_keys_for(version),
+        "version_output": version_output if version_output is not None else f"t3 v{version}",
     }
     cfg_path = dest.parent / f"{dest.name}.cfg.json"
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
@@ -119,7 +121,7 @@ def create_mock_t3(
         cfg = json.load(open({str(cfg_path)!r}, encoding="utf-8"))
         args = sys.argv[1:]
         if args == ["--version"]:
-            print(f"t3 v{{cfg['version']}}")
+            print(cfg["version_output"])
             sys.exit(0)
         if args == ["--help"]:
             print(cfg["main_help"])
@@ -622,6 +624,7 @@ class LockdownUnixTests(unittest.TestCase):
             gated = [c for c in report["checks"] if c["id"] == "policy.version_gated"]
             self.assertEqual(len(gated), 1)
             self.assertIn("settings.agentFeedback.mode", gated[0]["details"]["omitted"])
+            self.assertTrue(any("rejected the full" in a for a in report["appliedActions"]), report["appliedActions"])
 
     def test_policy_written_for_old_version_fails_after_upgrade(self) -> None:
         # Policy applied under 0.1.11, then t3 upgraded to 0.1.13: the agent feedback lock is missing.
@@ -667,7 +670,9 @@ class LockdownUnixTests(unittest.TestCase):
         res2 = self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json")
         self.assertEqual(res2.returncode, 0, res2.stdout + res2.stderr)
         report2 = json.loads(res2.stdout)
-        self.assertTrue(any(c["id"] == "settings.user_values_locked" and c["status"] == "INFO" for c in report2["checks"]))
+        locked = next(c for c in report2["checks"] if c["id"] == "settings.user_values_locked")
+        self.assertEqual(locked["status"], "INFO")
+        self.assertIn("fingerprint confirmed", locked["message"])
 
     def test_noninteractive_sudo_fails_fast_instead_of_hanging(self) -> None:
         fake_sudo = self.root / "fake-sudo"
@@ -691,7 +696,61 @@ class LockdownUnixTests(unittest.TestCase):
         self.assertFalse(self.policy_path.exists())
         report = json.loads(res.stdout)
         self.assertEqual(report["verdict"], "FAIL")
-        self.assertTrue(any("needs sudo" in a and "interactive terminal" in a for a in report["appliedActions"]))
+        self.assertTrue(any("needs sudo" in a and "--interactive-sudo" in a for a in report["appliedActions"]))
+
+    def test_interactive_sudo_flag_uses_plain_sudo(self) -> None:
+        log = self.root / "sudo-calls.txt"
+        fake_sudo = self.root / "fake-sudo"
+        fake_sudo.write_text(
+            "#!/usr/bin/env bash\n"
+            f'echo "$*" >> "{log}"\n'
+            'if [ "$1" = "-n" ]; then echo "sudo: a password is required" >&2; exit 1; fi\n'
+            'exec "$@"\n',
+            encoding="utf-8",
+        )
+        fake_sudo.chmod(0o755)
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")
+        self._write_live_runtime()
+        res = self._run(
+            "apply", "--interactive-sudo", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json",
+            env_extra={"T3CODE_NO_SUDO": "0", "T3CODE_SUDO_BIN": str(fake_sudo)},
+        )
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertTrue(self.policy_path.exists())
+        calls = log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(calls)
+        self.assertFalse(any(c.startswith("-n") for c in calls), calls)
+
+    def test_unknown_version_never_relaxes_silently(self) -> None:
+        # t3 works but its version output cannot be parsed.
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded", version_output="t3 (development build)")
+        self._write_live_runtime()
+        res = self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json")
+        # t3 accepted the full policy, so every lock is written even though the version is unknown.
+        pol = json.loads(self.policy_path.read_text(encoding="utf-8"))
+        self.assertEqual(pol["settings"]["agentFeedback.mode"], {"value": "off", "locked": True})
+        report = json.loads(res.stdout)
+        self.assertNotEqual(report["verdict"], "VERIFIED")
+        gated = next(c for c in report["checks"] if c["id"] == "policy.version_gated")
+        self.assertEqual(gated["status"], "INCOMPLETE")
+        self.assertIn("settings.agentFeedback.mode", gated["details"]["unverified"])
+
+        # The settings.json check does not depend on the version.
+        (self.userdata / "settings.json").write_text(json.dumps({"agentFeedback": {"mode": "on-request"}}), encoding="utf-8")
+        res2 = self._run("verify", "--no-policy", "--t3-bin", str(t3_bin), "--json")
+        report2 = json.loads(res2.stdout)
+        failed = next(c for c in report2["checks"] if c["id"] == "settings.user_file")
+        self.assertEqual(failed["status"], "FAIL")
+
+    def test_locked_user_value_needs_loaded_policy(self) -> None:
+        t3_bin = create_mock_t3(self.root / "t3", show_state="restart")
+        self._write_live_runtime()
+        (self.userdata / "settings.json").write_text(json.dumps({"agentFeedback": {"mode": "auto"}}), encoding="utf-8")
+        res = self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json")
+        report = json.loads(res.stdout)
+        item = next(c for c in report["checks"] if c["id"] == "settings.user_values_locked")
+        self.assertEqual(item["status"], "PENDING_RESTART")
+        self.assertNotEqual(report["verdict"], "VERIFIED")
 
     def test_rollback_steps_back_and_preserves_user_rc(self) -> None:
         t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")

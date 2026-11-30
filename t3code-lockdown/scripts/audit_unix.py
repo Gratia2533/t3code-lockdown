@@ -53,7 +53,7 @@ VERDICT_PRIORITY = {
 MANUAL_CHECKS = [
     "iOS app: Settings -> About T3 Code -> Diagnostics -> disable Send crash reports & Send connection traces.",
     "Host app: Settings -> Sharing & access -> confirm Publish agent activity is OFF.",
-    "Host app (T3 Code 0.1.12+): Settings -> Labs -> Agent feedback should read Off (locked by the policy; check by hand with --no-policy).",
+    "Host app (T3 Code 0.1.12+): Settings -> Labs -> Agent feedback must read Off (the policy locks it; confirm by hand when no policy is applied here or verify is not VERIFIED).",
     "Browser: avoid app.t3.codes hosted web client (use local desktop or Tailscale directly).",
 ]
 
@@ -430,6 +430,24 @@ def _audit_drift(
     return drift
 
 
+def _confirm_locked_user_values(checks: list[dict[str, Any]]) -> None:
+    """An unsafe value in settings.json is only overridden once the running server loaded the policy.
+
+    The static check sees the policy file on disk; here it is tied to the runtime evidence that the
+    server loaded that same file (`t3 policy show` and server-runtime.json fingerprints). Without
+    that evidence the stored value may still be in effect, so the check is not left at INFO.
+    """
+    item = next((c for c in checks if c["id"] == "settings.user_values_locked"), None)
+    if item is None:
+        return
+    runtime = {c["id"]: c["status"] for c in checks if c["id"] in ("runtime.policy_show", "runtime.server_json")}
+    if runtime.get("runtime.policy_show") == "PASS" and runtime.get("runtime.server_json") == "PASS":
+        item["message"] += " The running server loaded that policy (fingerprint confirmed)."
+        return
+    item["status"] = "PENDING_RESTART"
+    item["message"] += " Not yet confirmed that the running server loaded this policy, so the stored value may still be in effect; restart T3 Code and re-run verify."
+
+
 def run_verify(args: argparse.Namespace) -> dict[str, Any]:
     baseline = load_baseline(args.baseline)
     if args.profile not in baseline["profiles"]:
@@ -469,19 +487,31 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
     policy_baseline = baseline_for_version(baseline, early_version, for_policy=True)
     omitted = omitted_policy_keys(baseline, args.profile, early_version)
     if omitted and not args.no_policy:
-        _add_check(
-            checks,
-            "policy.version_gated",
-            "static",
-            "INFO",
-            f"Expected '{args.profile}' policy omits {', '.join(omitted)} for t3 {early_version or 'version unknown'} (older or unknown versions refuse those keys).",
-            {"omitted": omitted, "t3Version": early_version},
-        )
+        if early_version is None:
+            # Never relax silently: without a readable version these locks cannot be required or ruled out.
+            _add_check(
+                checks,
+                "policy.version_gated",
+                "static",
+                "INCOMPLETE",
+                f"Could not read the t3 version, so the version-gated '{args.profile}' locks ({', '.join(omitted)}) were not verified. Pass --t3-bin pointing to a working t3 and re-run verify.",
+                {"unverified": omitted, "t3Version": None},
+            )
+        else:
+            _add_check(
+                checks,
+                "policy.version_gated",
+                "static",
+                "INFO",
+                f"Expected '{args.profile}' policy omits {', '.join(omitted)} for t3 {early_version} (this version refuses those keys).",
+                {"omitted": omitted, "t3Version": early_version},
+            )
 
     static_env_ok = _audit_static(checks, policy_baseline, args, userdata_dir)
     t3_bin, running_pid, runtime_pid_alive, running_version = _audit_runtime(
         checks, baseline, args, t3_home, userdata_dir, static_env_ok
     )
+    _confirm_locked_user_values(checks)
 
     forbidden_hits, ps_err = inspect_forbidden_processes(baseline.get("forbiddenProcesses", ["cloudflared"]))
     if ps_err is not None or forbidden_hits is None:
@@ -601,6 +631,7 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--profile", default="standard")
     p_gen.add_argument("--org", default="Local")
     p_gen.add_argument("--t3-version", default="")
+    p_gen.add_argument("--all-keys", action="store_true", help="keep every policy key, including version-gated ones")
 
     p_env = sub.add_parser("check-env-file")
     p_env.add_argument("--baseline", required=True)
@@ -629,7 +660,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "generate-policy":
-        doc = build_policy_document(load_baseline(args.baseline), args.profile, args.org, args.t3_version or None)
+        doc = build_policy_document(load_baseline(args.baseline), args.profile, args.org, args.t3_version or None, all_keys=args.all_keys)
         print(json.dumps(doc, indent=2, ensure_ascii=False))
         return 0
 

@@ -94,10 +94,8 @@ def baseline_for_version(baseline: dict[str, Any], version: str | None, *, for_p
             for key, since in (gated.get("policySettings") or {}).items():
                 if not version_has(since, version):
                     prof.get("settings", {}).pop(key, None)
-        req = narrowed.get("requiredUserSettingValues") or {}
-        for key, since in (gated.get("userSettings") or {}).items():
-            if not version_has(since, version):
-                req.pop(key, None)
+        # requiredUserSettingValues are never narrowed: a value stored in settings.json means the
+        # installed version has that setting, so it is always checked.
         return narrowed
     if version_key(version) is None:
         return narrowed
@@ -130,9 +128,11 @@ def get_dotted(tree: Any, path: str) -> Any:
 
 
 def build_policy_document(
-    baseline: dict[str, Any], profile: str, org: str, t3_version: str | None = None
+    baseline: dict[str, Any], profile: str, org: str, t3_version: str | None = None, all_keys: bool = False
 ) -> dict[str, Any]:
-    baseline = baseline_for_version(baseline, t3_version, for_policy=True)
+    """Policy for `profile`. all_keys=True keeps every key; otherwise keys `t3_version` lacks are left out."""
+    if not all_keys:
+        baseline = baseline_for_version(baseline, t3_version, for_policy=True)
     profiles = baseline["profiles"]
     if profile not in profiles:
         raise ValueError(f"unknown profile: {profile}")

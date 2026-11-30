@@ -4,7 +4,7 @@
 #   lockdown.sh [apply|verify|rollback|snapshot]
 #               [--profile standard|strict] [--org NAME]
 #               [--policy-path PATH] [--no-policy]
-#               [--t3-bin PATH] [--allow-unvalidated-policy] [--json]
+#               [--t3-bin PATH] [--allow-unvalidated-policy] [--interactive-sudo] [--json]
 #
 # Exit codes (verify / apply):
 #   0  = VERIFIED        (all static, runtime, network, and drift checks passed)
@@ -14,7 +14,7 @@
 #   30 = INCOMPLETE      (required verification dependency or t3 binary unavailable)
 #
 # Idempotent. Backs up every file before modifying it. Never touches firewall/hosts/processes.
-# Writing the policy needs sudo. Without a terminal, sudo runs as 'sudo -n' and apply fails fast.
+# Writing the policy needs sudo, run as 'sudo -n' (fails fast). Use --interactive-sudo to get a prompt.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -38,6 +38,7 @@ ORG="Local"
 POLICY_PATH=""
 NO_POLICY=0
 ALLOW_UNVALIDATED_POLICY=0
+INTERACTIVE_SUDO=0
 T3_BIN_ARG=""
 AS_JSON=0
 
@@ -55,6 +56,7 @@ while [ $# -gt 0 ]; do
     --policy-path)              need_arg "$@"; POLICY_PATH="$2"; shift 2 ;;
     --no-policy)                NO_POLICY=1; shift ;;
     --allow-unvalidated-policy) ALLOW_UNVALIDATED_POLICY=1; shift ;;
+    --interactive-sudo)         INTERACTIVE_SUDO=1; shift ;;
     --t3-bin)                   need_arg "$@"; T3_BIN_ARG="$2"; shift 2 ;;
     --json)                     AS_JSON=1; shift ;;
     -h|--help)
@@ -89,9 +91,9 @@ TS="$(date +%Y%m%d-%H%M%S)"
 BEGIN="# >>> t3code-lockdown >>>"
 END="# <<< t3code-lockdown <<<"
 
-# sudo is only needed for the policy file. Without a terminal to type a password into, plain
-# `sudo` waits forever (for example when an agent runs this script), so use `sudo -n` there and
-# fail with an instruction instead of hanging.
+# sudo is only needed for the policy file. A password prompt can wait forever when nobody is
+# there to answer it (an agent's shell, even one running in a pty), so sudo runs as `sudo -n`
+# by default and fails with an instruction instead. --interactive-sudo allows the prompt.
 SUDO=""
 SUDO_BIN="sudo"
 if [ "$TEST_MODE" = "1" ] && [ -n "${T3CODE_SUDO_BIN:-}" ]; then
@@ -100,7 +102,7 @@ fi
 if [ "$(id -u)" -ne 0 ]; then
   if [ "$TEST_MODE" = "1" ] && [ "${T3CODE_NO_SUDO:-0}" = "1" ]; then
     SUDO=""
-  elif [ -t 0 ]; then
+  elif [ "$INTERACTIVE_SUDO" = "1" ]; then
     SUDO="$SUDO_BIN"
   else
     SUDO="$SUDO_BIN -n"
@@ -117,7 +119,7 @@ ensure_sudo() {
   if $SUDO true >/dev/null 2>&1; then
     return 0
   fi
-  log_action "[policy] ABORTED: writing $POLICY_PATH needs sudo, but sudo wants a password and there is no terminal to type it in (not written). Run this script yourself in an interactive terminal, or run 'sudo -v' in the same terminal session first."
+  log_action "[policy] ABORTED: writing $POLICY_PATH needs sudo, but sudo wants a password (not written; sudo runs non-interactively by default). Run 'sudo -v' in your own terminal and then this command in the same terminal, or re-run it there with --interactive-sudo to type the password at the prompt."
   return 1
 }
 
@@ -296,29 +298,40 @@ apply_policy() {
     fi
   fi
 
-  local tmp t3_bin t3_version=""
-  # Policy keys depend on the installed t3 version: older versions refuse keys they do not know.
+  local tmp tmp_gated t3_bin t3_version=""
   t3_bin="$(discover_t3_for_apply || true)"
   if [ -n "$t3_bin" ]; then
     t3_version="$("$t3_bin" --version 2>/dev/null | grep -oE '[0-9]+\.[0-9]+\.[0-9]+[-+A-Za-z0-9._]*' | head -n1 || true)"
   fi
+  # t3 itself decides which keys it accepts: try the full policy first, and leave out the
+  # version-gated keys (baseline introducedIn) only when 't3 policy check' rejects it.
   tmp="$(mktemp)"
-  python3 "$AUDIT_HELPER" generate-policy --baseline "$BASELINE_PATH" --profile "$PROFILE" --org "$ORG" --t3-version "$t3_version" > "$tmp"
+  tmp_gated="$(mktemp)"
+  python3 "$AUDIT_HELPER" generate-policy --baseline "$BASELINE_PATH" --profile "$PROFILE" --org "$ORG" --all-keys > "$tmp"
+  python3 "$AUDIT_HELPER" generate-policy --baseline "$BASELINE_PATH" --profile "$PROFILE" --org "$ORG" --t3-version "$t3_version" > "$tmp_gated"
 
   # Pre-validate policy with t3 CLI before deploying so we never write a startup-breaking policy.
   if [ -n "$t3_bin" ]; then
     if ! "$t3_bin" policy check "$tmp" >/dev/null 2>&1; then
-      log_action "[policy] ABORTED: 't3 policy check' rejected generated '$PROFILE' policy (not written)"
-      rm -f "$tmp"
-      return 1
+      if ! cmp -s "$tmp" "$tmp_gated" && "$t3_bin" policy check "$tmp_gated" >/dev/null 2>&1; then
+        log_action "[policy] t3 ${t3_version:-(version unknown)} rejected the full '$PROFILE' policy; writing it without the keys this version does not know (see policy.version_gated)"
+        mv -f "$tmp_gated" "$tmp"
+      else
+        log_action "[policy] ABORTED: 't3 policy check' rejected generated '$PROFILE' policy (not written)"
+        rm -f "$tmp" "$tmp_gated"
+        return 1
+      fi
     fi
   elif [ "$ALLOW_UNVALIDATED_POLICY" != "1" ]; then
     log_action "[policy] ABORTED: t3 binary not found; refusing to write unvalidated policy (pass --t3-bin PATH or --allow-unvalidated-policy to override)"
-    rm -f "$tmp"
+    rm -f "$tmp" "$tmp_gated"
     return 1
   else
-    log_action "[policy] WARNING: t3 binary not found; writing policy without 't3 policy check' (--allow-unvalidated-policy)"
+    # No t3 to ask: leave out version-gated keys so an older T3 Code can still start. verify reports INCOMPLETE.
+    mv -f "$tmp_gated" "$tmp"
+    log_action "[policy] WARNING: t3 binary not found; writing policy without 't3 policy check' and without version-gated keys (--allow-unvalidated-policy)"
   fi
+  rm -f "$tmp_gated"
 
   if [ -f "$POLICY_PATH" ] && cmp -s "$tmp" "$POLICY_PATH"; then
     log_action "[policy] $POLICY_PATH already up to date for '$PROFILE' profile (unchanged)"
@@ -393,7 +406,7 @@ rollback() {
 
   if [ "$NO_POLICY" = 0 ] && [ -n "$POLICY_PATH" ] && [ -f "$POLICY_PATH" ]; then
     if ! ensure_sudo; then
-      echo "[policy] rollback of $POLICY_PATH skipped (sudo unavailable without a terminal)" >&2
+      echo "[policy] rollback of $POLICY_PATH skipped (sudo needs a password; run 'sudo -v' first or add --interactive-sudo)" >&2
       return 1
     fi
     latest=""
@@ -432,7 +445,7 @@ case "$MODE" in
     rollback
     ;;
   *)
-    echo "usage: $0 [apply|verify|rollback|snapshot] [--profile standard|strict] [--org NAME] [--policy-path PATH] [--no-policy] [--t3-bin PATH] [--json]" >&2
+    echo "usage: $0 [apply|verify|rollback|snapshot] [--profile standard|strict] [--org NAME] [--policy-path PATH] [--no-policy] [--t3-bin PATH] [--allow-unvalidated-policy] [--interactive-sudo] [--json]" >&2
     exit 2
     ;;
 esac

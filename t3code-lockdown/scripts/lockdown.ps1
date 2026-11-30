@@ -55,7 +55,7 @@ $VerdictPriority = @{ 'VERIFIED' = 0; 'PENDING_RESTART' = 1; 'INCOMPLETE' = 2; '
 $ManualChecks = @(
   'iOS app: Settings -> About T3 Code -> Diagnostics -> disable Send crash reports & Send connection traces.',
   'Host app: Settings -> Sharing & access -> confirm Publish agent activity is OFF.',
-  'Host app (T3 Code 0.1.12+): Settings -> Labs -> Agent feedback should read Off (locked by the policy; check by hand for -Backend Wsl until the WSL side is verified).',
+  'Host app (T3 Code 0.1.12+): Settings -> Labs -> Agent feedback must read Off (the policy locks it; confirm by hand when no policy is applied here or verify is not VERIFIED).',
   'Browser: avoid app.t3.codes hosted web client (use local desktop or Tailscale directly).'
 )
 
@@ -93,24 +93,38 @@ function Set-WindowsPolicy {
   if (Test-Path $RegKey) { Log-Action "[policy] SKIPPED: registry/GPO policy already exists at $RegKey (coexistence breaks T3 Code startup)"; return }
   if (-not $IsAdmin) { Log-Action '[policy] WARNING: not elevated; re-run in Administrator PowerShell to write Windows policy'; return }
 
-  # Policy keys depend on the installed t3 version: older versions refuse keys they do not know.
+  # t3 itself decides which keys it accepts: try the full policy first, and leave out the
+  # version-gated keys (baseline introducedIn) only when 't3 policy check' rejects it.
   $exe = Find-T3Binary -ExplicitBin $T3Bin -HomeDir $T3Home
   $t3Version = Get-T3Version -ExePath $exe
+  $fullJson = New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $ProfileSpec -OrgName $Organization
   $versionSpec = (Get-BaselineForVersion -BaselineObj $Baseline -Version $t3Version -ForPolicy)['profiles'][$ProfileKey]
-  $omitted = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $t3Version
-  if ($omitted.Count -gt 0) { Log-Action "[policy] t3 $(if ($t3Version) { $t3Version } else { 'version unknown' }): leaving out $($omitted -join ', ') (older or unknown versions refuse them)" }
-  $expectedJson = New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $versionSpec -OrgName $Organization
+  $gatedJson = New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $versionSpec -OrgName $Organization
+  $versionLabel = if ($t3Version) { $t3Version } else { '(version unknown)' }
+  $expectedJson = $fullJson
   $tmpFile = Join-Path ([IO.Path]::GetTempPath()) ("t3-policy-" + [Guid]::NewGuid().ToString('N') + '.json')
-  Write-Utf8NoBom -Path $tmpFile -Content $expectedJson
+  Write-Utf8NoBom -Path $tmpFile -Content $fullJson
   try {
     if ($exe) {
       $chk = Invoke-NativeCapture -Exe $exe -Arguments @('policy', 'check', $tmpFile)
-      if ($chk.exitCode -ne 0) { Log-Action "[policy] ABORTED: 't3 policy check' rejected generated '$ProfileKey' policy (not written)"; return }
+      if ($chk.exitCode -ne 0) {
+        $fallbackOk = $false
+        if ($gatedJson -ne $fullJson) {
+          Write-Utf8NoBom -Path $tmpFile -Content $gatedJson
+          $chk2 = Invoke-NativeCapture -Exe $exe -Arguments @('policy', 'check', $tmpFile)
+          $fallbackOk = ($chk2.exitCode -eq 0)
+        }
+        if (-not $fallbackOk) { Log-Action "[policy] ABORTED: 't3 policy check' rejected generated '$ProfileKey' policy (not written)"; return }
+        $expectedJson = $gatedJson
+        Log-Action "[policy] t3 $versionLabel rejected the full '$ProfileKey' policy; writing it without the keys this version does not know (see policy.version_gated)"
+      }
     } elseif (-not $AllowUnvalidatedPolicy) {
       Log-Action '[policy] ABORTED: t3 binary not found; refusing to write unvalidated policy (pass -T3Bin PATH or -AllowUnvalidatedPolicy to override)'
       return
     } else {
-      Log-Action "[policy] WARNING: t3 binary not found; writing policy without 't3 policy check' (-AllowUnvalidatedPolicy)"
+      # No t3 to ask: leave out version-gated keys so an older T3 Code can still start. Verify reports INCOMPLETE.
+      $expectedJson = $gatedJson
+      Log-Action "[policy] WARNING: t3 binary not found; writing policy without 't3 policy check' and without version-gated keys (-AllowUnvalidatedPolicy)"
     }
     New-Item -ItemType Directory -Force -Path $PolicyDir | Out-Null
     if (Test-Path -LiteralPath $PolicyPath) {
@@ -175,7 +189,12 @@ function Invoke-LockdownVerify {
     $ProfileSpecV = $policyBaseline['profiles'][$ProfileKey]
     $omitted = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $earlyVersion
     if ($omitted.Count -gt 0) {
-      Add-Check 'policy.version_gated' 'static' 'INFO' "Expected '$ProfileKey' policy omits $($omitted -join ', ') for t3 $(if ($earlyVersion) { $earlyVersion } else { 'version unknown' }) (older or unknown versions refuse those keys)." @{ omitted = @($omitted); t3Version = $earlyVersion }
+      if (-not $earlyVersion) {
+        # Never relax silently: without a readable version these locks cannot be required or ruled out.
+        Add-Check 'policy.version_gated' 'static' 'INCOMPLETE' "Could not read the t3 version, so the version-gated '$ProfileKey' locks ($($omitted -join ', ')) were not verified. Pass -T3Bin pointing to a working t3 and re-run verify." @{ unverified = @($omitted); t3Version = $null }
+      } else {
+        Add-Check 'policy.version_gated' 'static' 'INFO' "Expected '$ProfileKey' policy omits $($omitted -join ', ') for t3 $earlyVersion (this version refuses those keys)." @{ omitted = @($omitted); t3Version = $earlyVersion }
+      }
     }
     $policyLockedSettings = [ordered]@{}
 
@@ -336,6 +355,18 @@ function Invoke-LockdownVerify {
       if ($null -eq $snap.cliSubcommands -or $null -eq $snap.policySubcommands) { Add-Check 'drift.cli_surface' 'drift' 'INCOMPLETE' 'Could not parse t3 --help / policy --help subcommands.' }
       elseif ($drift.cliChanged) { Add-Check 'drift.cli_surface' 'drift' 'DRIFT_DETECTED' 'New T3 CLI subcommands detected outside audited baseline.' $drift }
       else { Add-Check 'drift.cli_surface' 'drift' 'PASS' 'T3 CLI subcommands match audited baseline.' }
+    }
+  }
+
+  # An unsafe value in settings.json is only overridden once the running server loaded the policy.
+  $lockedItem = @($checks | Where-Object { $_.id -eq 'settings.user_values_locked' }) | Select-Object -First 1
+  if ($lockedItem) {
+    $showOk = @($checks | Where-Object { $_.id -eq 'runtime.policy_show' -and $_.status -eq 'PASS' }).Count -gt 0
+    $rtOk = @($checks | Where-Object { $_.id -eq 'runtime.server_json' -and $_.status -eq 'PASS' }).Count -gt 0
+    if ($showOk -and $rtOk) { $lockedItem['message'] = $lockedItem['message'] + ' The running server loaded that policy (fingerprint confirmed).' }
+    else {
+      $lockedItem['status'] = 'PENDING_RESTART'
+      $lockedItem['message'] = $lockedItem['message'] + ' Not yet confirmed that the running server loaded this policy, so the stored value may still be in effect; restart T3 Code and re-run verify.'
     }
   }
 

@@ -155,7 +155,7 @@
     "templates"
   ],
   "introducedIn": {
-    "_comment": "Baseline entries that older audited versions do not have. Policy keys listed here are omitted from generated/expected policies for older or unknown t3 versions (an older t3 refuses to start on unknown keys); surfaces listed here are not expected from older versions during drift detection.",
+    "_comment": "Baseline entries that older audited versions do not have. apply tries the full policy first and falls back to leaving out the policy keys listed here only when 't3 policy check' rejects it (an older t3 refuses to start on unknown keys); verify expects them whenever the installed t3 version has them and reports INCOMPLETE when the version cannot be read. Surfaces listed here are not expected from older versions during drift detection.",
     "policyLimits": {
       "worktreeLayoutCommands": "0.1.12"
     },
@@ -171,9 +171,6 @@
     },
     "policySubcommands": {
       "settings": "0.1.12"
-    },
-    "userSettings": {
-      "agentFeedback.mode": "0.1.12"
     }
   }
 }

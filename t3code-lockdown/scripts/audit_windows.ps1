@@ -75,11 +75,8 @@ function Get-BaselineForVersion {
         }
       }
     }
-    if ($gated.Contains('userSettings') -and $b.Contains('requiredUserSettingValues') -and $b['requiredUserSettingValues']) {
-      foreach ($k in @($gated['userSettings'].Keys)) {
-        if (-not (Test-VersionHas -Introduced $gated['userSettings'][$k] -Version $Version) -and $b['requiredUserSettingValues'].Contains($k)) { $b['requiredUserSettingValues'].Remove($k) }
-      }
-    }
+    # requiredUserSettingValues are never narrowed: a value stored in settings.json means the
+    # installed version has that setting, so it is always checked.
     return $b
   }
   if ($null -eq (ConvertTo-VersionKey $Version)) { return $b }
