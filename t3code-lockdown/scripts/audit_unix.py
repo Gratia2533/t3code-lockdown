@@ -281,7 +281,10 @@ def _audit_runtime(
         if not args.no_policy and args.policy_path and os.path.isfile(args.policy_path):
             code, out, err = run_cmd([t3_bin, "policy", "check", args.policy_path])
             combined = (out + "\n" + err).strip()
-            if code != 0:
+            if code in (124, 126, 127):
+                # The check did not run (timeout / not executable / not found): unknown, not a rejection.
+                _add_check(checks, "policy.cli_check", "runtime", "INCOMPLETE", f"t3 policy check could not run for {args.policy_path} (exit {code}).", {"output": combined[:500]})
+            elif code != 0:
                 _add_check(checks, "policy.cli_check", "runtime", "FAIL", f"t3 policy check failed for {args.policy_path}", {"output": combined[:500]})
             else:
                 m_fp = re.search(r"fingerprint\s+([0-9A-Za-z_-]+)", combined)
@@ -353,7 +356,7 @@ def _audit_runtime(
                         _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) has no managedPolicy loaded (restart required).")
                     elif installed_fp and mp_fp != installed_fp:
                         _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) loaded stale policy fingerprint {mp_fp} != installed {installed_fp}.")
-                    elif mp_src and args.policy_path and os.path.realpath(str(mp_src)) != os.path.realpath(args.policy_path):
+                    elif mp_src and args.policy_path and not _same_policy_path(str(mp_src), args.policy_path):
                         # The fingerprint covers policy content only; also require the same file.
                         _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) loaded a policy from {mp_src}, not {args.policy_path} (restart T3 Code so it reads the expected file).")
                     else:
@@ -435,18 +438,35 @@ def _audit_drift(
 
 
 def _t3_accepts_full_profile(t3_bin: str, baseline: dict[str, Any], profile: str) -> bool | None:
-    """True/False from `t3 policy check` on the full profile (every version-gated key); None if it cannot run."""
+    """True/False from `t3 policy check` on the full profile (every version-gated key).
+
+    None means the check could not run (timeout, command not found, not executable), which
+    tells nothing about which keys t3 accepts.
+    """
     doc = build_policy_document(baseline, profile, "Local", all_keys=True)
     fd, tmp = tempfile.mkstemp(prefix="t3-lockdown-full-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(doc, fh)
-        code, _, _ = run_cmd([t3_bin, "policy", "check", tmp])
+        try:
+            code, _, _ = run_cmd([t3_bin, "policy", "check", tmp])
+        except OSError:
+            return None
     finally:
         os.unlink(tmp)
-    if code in (124, 127):
+    if code in (124, 126, 127):
         return None
     return code == 0
+
+
+def _same_policy_path(a: str, b: str) -> bool:
+    """Whether two policy paths name the same file (symlinks and case-insensitive filesystems included)."""
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
 
 
 def _confirm_locked_user_values(checks: list[dict[str, Any]]) -> None:
@@ -508,7 +528,19 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
         if not args.no_policy:
             full_accepted = _t3_accepts_full_profile(early_bin, baseline, args.profile)
     table_omits = omitted_policy_keys(baseline, args.profile, early_version)
-    if full_accepted:
+    if full_accepted is None and early_bin and not args.no_policy:
+        # The check itself failed. That is not a rejection, so the version table is not consulted:
+        # the version-gated locks are reported as unverified (INCOMPLETE), neither passed nor failed.
+        policy_baseline = baseline_for_version(baseline, None, for_policy=True)
+        _add_check(
+            checks,
+            "policy.version_gated",
+            "static",
+            "INCOMPLETE",
+            f"'t3 policy check' could not run on the full '{args.profile}' profile (timed out, not found or not executable), so it is unknown which version-gated locks this t3 supports; these were not verified: {', '.join(omitted_policy_keys(baseline, args.profile, None))}. Fix the t3 binary (or pass --t3-bin) and re-run verify.",
+            {"unverified": omitted_policy_keys(baseline, args.profile, None), "t3Version": early_version, "t3AcceptsFullProfile": None, "policyCheckRan": False},
+        )
+    elif full_accepted:
         policy_baseline = baseline
         if table_omits:
             _add_check(

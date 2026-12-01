@@ -193,11 +193,19 @@ function Invoke-LockdownVerify {
       try {
         Write-Utf8NoBom -Path $fullTmp -Content (New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $Baseline['profiles'][$ProfileKey] -OrgName 'Local')
         $fullChk = Invoke-NativeCapture -Exe $earlyExe -Arguments @('policy', 'check', $fullTmp)
-        $fullAccepted = ($fullChk.exitCode -eq 0)
+        # 124/126/127 or no exit code: the check did not run, which is not a rejection.
+        if ($null -eq $fullChk.exitCode -or @(124, 126, 127) -contains [int]$fullChk.exitCode) { $fullAccepted = $null }
+        else { $fullAccepted = ([int]$fullChk.exitCode -eq 0) }
       } catch { $fullAccepted = $null } finally { Remove-Item -LiteralPath $fullTmp -Force -ErrorAction SilentlyContinue }
     }
     $omitted = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $earlyVersion
-    if ($fullAccepted -eq $true) {
+    if ($null -eq $fullAccepted -and $earlyExe) {
+      # The check itself failed. That is not a rejection, so the version table is not consulted:
+      # the version-gated locks are reported as unverified (INCOMPLETE), neither passed nor failed.
+      $policyBaseline = Get-BaselineForVersion -BaselineObj $Baseline -Version $null -ForPolicy
+      $allGated = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $null
+      Add-Check 'policy.version_gated' 'static' 'INCOMPLETE' "'t3 policy check' could not run on the full '$ProfileKey' profile (timed out, not found or not executable), so it is unknown which version-gated locks this t3 supports; these were not verified: $($allGated -join ', '). Fix the t3 binary (or pass -T3Bin) and re-run verify." @{ unverified = @($allGated); t3Version = $earlyVersion; t3AcceptsFullProfile = $null; policyCheckRan = $false }
+    } elseif ($fullAccepted -eq $true) {
       $policyBaseline = $Baseline
       if ($omitted.Count -gt 0) {
         $vl = if ($earlyVersion) { $earlyVersion } else { '(version unknown)' }
@@ -320,7 +328,11 @@ function Invoke-LockdownVerify {
 
       if ($hasFile) {
         $chk = Invoke-NativeCapture -Exe $t3Exe -Arguments @('policy', 'check', $PolicyPath)
-        if ($chk.exitCode -ne 0) { Add-Check 'policy.cli_check' 'runtime' 'FAIL' "t3 policy check failed for $PolicyPath" @{ output = $chk.output.Trim() } }
+        if ($null -eq $chk.exitCode -or @(124, 126, 127) -contains [int]$chk.exitCode) {
+          # The check did not run (timeout / not executable / not found): unknown, not a rejection.
+          Add-Check 'policy.cli_check' 'runtime' 'INCOMPLETE' "t3 policy check could not run for $PolicyPath (exit $($chk.exitCode))." @{ output = ([string]$chk.output).Trim() }
+        }
+        elseif ($chk.exitCode -ne 0) { Add-Check 'policy.cli_check' 'runtime' 'FAIL' "t3 policy check failed for $PolicyPath" @{ output = $chk.output.Trim() } }
         else {
           if ($chk.output -match 'fingerprint\s+([0-9A-Za-z_-]+)') { $installedFp = $Matches[1] }
           Add-Check 'policy.cli_check' 'runtime' 'PASS' "t3 policy check passed (fingerprint: $(if ($installedFp) { $installedFp } else { 'unknown' }))."
@@ -357,7 +369,7 @@ function Invoke-LockdownVerify {
             $mpFp = if ($rt.PSObject.Properties['managedPolicy'] -and $rt.managedPolicy) { [string]$rt.managedPolicy.fingerprint } else { '' }
             if ([string]::IsNullOrWhiteSpace($mpFp)) { Add-Check 'runtime.server_json' 'runtime' 'PENDING_RESTART' "Running server (pid $($rt.pid)) has no managedPolicy loaded." }
             elseif ($installedFp -and $mpFp -ne $installedFp) { Add-Check 'runtime.server_json' 'runtime' 'PENDING_RESTART' "Running server fingerprint $mpFp != installed $installedFp." }
-            elseif ($rt.managedPolicy.PSObject.Properties['source'] -and -not [string]::IsNullOrWhiteSpace([string]$rt.managedPolicy.source) -and ([IO.Path]::GetFullPath([string]$rt.managedPolicy.source) -ne [IO.Path]::GetFullPath($PolicyPath))) {
+            elseif ($rt.managedPolicy.PSObject.Properties['source'] -and -not [string]::IsNullOrWhiteSpace([string]$rt.managedPolicy.source) -and -not (Test-SamePolicyPath -A ([string]$rt.managedPolicy.source) -B $PolicyPath)) {
               # The fingerprint covers policy content only; also require the same file.
               Add-Check 'runtime.server_json' 'runtime' 'PENDING_RESTART' "Running server (pid $($rt.pid)) loaded a policy from $($rt.managedPolicy.source), not $PolicyPath (restart T3 Code so it reads the expected file)."
             }

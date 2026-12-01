@@ -14,7 +14,7 @@ function Assert-True {
   if (-not $Condition) { throw "ASSERTION FAILED: $Message" }
 }
 
-Write-Host '[1/6] PowerShell AST syntax check...'
+Write-Host '[1/8] PowerShell AST syntax check...'
 foreach ($f in @($Ps1Path, (Join-Path $RepoRoot 't3code-lockdown\scripts\audit_windows.ps1'))) {
   $tokens = $null
   $errors = $null
@@ -29,7 +29,7 @@ $OrigLoc = Get-Location
 Set-Location $TmpDir
 
 try {
-  Write-Host '[2/6] Verify -Backend Wsl without -CheckWsl fails closed (never claims safe)...'
+  Write-Host '[2/8] Verify -Backend Wsl without -CheckWsl fails closed (never claims safe)...'
   $outWsl = & powershell -NoProfile -ExecutionPolicy Bypass -File $Ps1Path -Mode Verify -Backend Wsl -PolicyPath (Join-Path $TmpDir 'nonexistent.json') -Json | Out-String
   $codeWsl = $LASTEXITCODE
   $jsonWsl = $outWsl | ConvertFrom-Json
@@ -37,7 +37,7 @@ try {
   Assert-True ($jsonWsl.safeToClaimLocked -eq $false) 'Expected safeToClaimLocked=false without -CheckWsl'
   Write-Host "      PASS (verdict=$($jsonWsl.verdict), exit=$codeWsl)"
 
-  Write-Host '[3/6] Verify -Backend Windows rejects missing policy...'
+  Write-Host '[3/8] Verify -Backend Windows rejects missing policy...'
   $missingPol = Join-Path $TmpDir 'missing-policy.json'
   $outMiss = & powershell -NoProfile -ExecutionPolicy Bypass -File $Ps1Path -Mode Verify -Backend Windows -PolicyPath $missingPol -T3Home (Join-Path $TmpDir 't3home') -Json | Out-String
   $codeMiss = $LASTEXITCODE
@@ -46,7 +46,7 @@ try {
   Assert-True ($jsonMiss.verdict -eq 'FAIL') "Expected FAIL verdict, got $($jsonMiss.verdict)"
   Write-Host '      PASS'
 
-  Write-Host '[4/6] Verify -Backend Windows detects drift on mock t3.cmd (version 0.1.99)...'
+  Write-Host '[4/8] Verify -Backend Windows detects drift on mock t3.cmd (version 0.1.99)...'
   $t3Home = Join-Path $TmpDir 't3home-drift'
   New-Item -ItemType Directory -Force -Path (Join-Path $t3Home 'userdata') | Out-Null
   $strictPol = Join-Path $TmpDir 'strict-policy.json'
@@ -137,7 +137,7 @@ exit /b 0
   Assert-True ($snapJson.diffAgainstBaseline.detected -eq $true) 'Expected snapshot drift detected=true'
   Write-Host '      PASS (Snapshot drift detected)'
 
-  Write-Host '[5/6] Verify -Backend Windows -Profile Strict validates policy content and surfaces drift...'
+  Write-Host '[5/8] Verify -Backend Windows -Profile Strict validates policy content and surfaces drift...'
   $outDrift = & powershell -NoProfile -ExecutionPolicy Bypass -File $Ps1Path -Mode Verify -Backend Windows -Profile Strict -PolicyPath $strictPol -T3Home $t3Home -T3Bin $mockCmd -Json | Out-String
   $jsonDrift = $outDrift | ConvertFrom-Json
   $polCheck = @($jsonDrift.checks | Where-Object { $_.id -eq 'policy.file' })[0]
@@ -149,7 +149,7 @@ exit /b 0
   Assert-True ($jsonDrift.safeToClaimLocked -eq $false) 'Expected safeToClaimLocked=false when drifted'
   Write-Host '      PASS'
 
-  Write-Host '[6/6] Version-gated policy keys follow the installed t3 version...'
+  Write-Host '[6/8] Version-gated policy keys follow the installed t3 version...'
   . (Join-Path $RepoRoot 't3code-lockdown\scripts\audit_windows.ps1')
   $baseObj = (Read-Utf8Text $BaselinePath) | ConvertFrom-Json
   foreach ($v in @('0.1.11', '', $null)) {
@@ -175,6 +175,35 @@ exit /b 0
     $d = Compute-Drift -BaselineObj $baseObj -Snap $snapFake -RunningVersion $null
     Assert-True ($d.detected -eq $false) "Audited version $v surfaces must not report drift"
   }
+  Write-Host '      PASS'
+
+  Write-Host '[7/8] Verify reports INCOMPLETE (not a rejection) when t3 policy check cannot run...'
+  $brokenCmd = Join-Path $TmpDir 'mock-t3-nocheck.cmd'
+  $brokenBody = $mockBody.Replace(@'
+:polcheck
+echo Managed by TestOrg (%~3, fingerprint deadbeef1234).
+exit /b 0
+'@, @'
+:polcheck
+echo 't3' is not recognized as an internal or external command 1>&2
+exit /b 127
+'@)
+  Assert-True ($brokenBody -ne $mockBody) 'Mock rewrite for the policy-check failure did not apply'
+  [IO.File]::WriteAllText($brokenCmd, ($brokenBody -replace "`r?`n", "`r`n"), [Text.Encoding]::ASCII)
+  $outBroken = & powershell -NoProfile -ExecutionPolicy Bypass -File $Ps1Path -Mode Verify -Backend Windows -Profile Strict -PolicyPath $strictPol -T3Home $t3Home -T3Bin $brokenCmd -Json | Out-String
+  $jsonBroken = $outBroken | ConvertFrom-Json
+  $gated = @($jsonBroken.checks | Where-Object { $_.id -eq 'policy.version_gated' })[0]
+  Assert-True ($null -ne $gated) 'Expected a policy.version_gated check when policy check cannot run'
+  Assert-True ($gated.status -eq 'INCOMPLETE') "Expected policy.version_gated INCOMPLETE, got $($gated.status) ($($gated.message))"
+  Assert-True ($gated.message -like '*could not run*') "Expected 'could not run' in message, got: $($gated.message)"
+  Assert-True ($gated.message -notlike '*rejected*') "Message must not claim a rejection: $($gated.message)"
+  Assert-True ($jsonBroken.safeToClaimLocked -eq $false) 'Expected safeToClaimLocked=false when policy check cannot run'
+  Write-Host '      PASS'
+
+  Write-Host '[8/8] Policy path comparison ignores case and separator style on Windows...'
+  Assert-True (Test-SamePolicyPath -A 'C:\ProgramData\T3Code\policy.json' -B 'c:/programdata/t3code/POLICY.json') 'Same path in different case/separators must match'
+  Assert-True (-not (Test-SamePolicyPath -A 'C:\ProgramData\T3Code\policy.json' -B 'C:\ProgramData\Other\policy.json')) 'Different files must not match'
+  Assert-True (-not (Test-SamePolicyPath -A '/mnt/c/ProgramData/T3Code/policy.json' -B 'C:\ProgramData\T3Code\policy.json')) 'WSL-style paths are not translated'
   Write-Host '      PASS'
 
   Write-Host 'ALL POWERSHELL TESTS PASSED.'

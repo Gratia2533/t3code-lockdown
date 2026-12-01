@@ -179,6 +179,27 @@ function Invoke-NativeCapture {
   }
 }
 
+function Test-SamePolicyPath {
+  # Whether two policy paths name the same file. On Windows paths are case-insensitive and
+  # '/' and '\' are the same separator, so C:\ProgramData\T3Code\policy.json and
+  # c:/programdata/t3code/POLICY.json match. Paths in another OS's format (WSL /mnt/c/... vs C:\...)
+  # are not translated.
+  param([Parameter(Mandatory = $true)][string]$A, [Parameter(Mandatory = $true)][string]$B)
+  $onWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or ($IsWindows -eq $true)
+  $norm = {
+    param([string]$p)
+    $full = [IO.Path]::GetFullPath($p)
+    if ($onWindows) { $full = $full.Replace('/', '\') }
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) { $full = $full.TrimEnd('\', '/') }
+    return $full
+  }
+  $na = & $norm $A
+  $nb = & $norm $B
+  $cmp = if ($onWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  return [string]::Equals($na, $nb, $cmp)
+}
+
 function Find-T3Binary {
   param([string]$ExplicitBin, [string]$HomeDir)
   $candidates = New-Object System.Collections.Generic.List[string]

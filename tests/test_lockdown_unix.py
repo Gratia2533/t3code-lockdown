@@ -85,6 +85,7 @@ def create_mock_t3(
     reject_policy: bool = False,
     version_output: str | None = None,
     unknown_keys: list[str] | None = None,
+    policy_check_exit: int | None = None,
 ) -> Path:
     ver_admx, ver_cli, ver_pol = surfaces_for(version)
     admx_xml = build_admx(admx_policies if admx_policies is not None else ver_admx)
@@ -109,6 +110,7 @@ def create_mock_t3(
         "main_help": main_help,
         "policy_help": policy_help,
         "reject_policy": reject_policy,
+        "policy_check_exit": policy_check_exit,
         "unknown_keys": unknown_keys if unknown_keys is not None else unknown_policy_keys_for(version),
         "version_output": version_output if version_output is not None else f"t3 v{version}",
     }
@@ -131,6 +133,10 @@ def create_mock_t3(
             print(cfg["policy_help"])
             sys.exit(0)
         if args[:2] == ["policy", "check"]:
+            if cfg["policy_check_exit"] is not None:
+                # Simulates a check that never ran: 124 = timed out (as timeout(1) reports), 127 = not found.
+                print("t3: policy check could not run", file=sys.stderr)
+                sys.exit(cfg["policy_check_exit"])
             if cfg["reject_policy"]:
                 print("ERROR: ManagedPolicyFileError: rejected", file=sys.stderr)
                 sys.exit(1)
@@ -755,6 +761,34 @@ class LockdownUnixTests(unittest.TestCase):
         self.assertEqual(gated["status"], "INCOMPLETE")
         self.assertIn("settings.agentFeedback.mode", gated["details"]["unverified"])
         self.assertNotEqual(report["verdict"], "VERIFIED")
+
+    def test_policy_check_that_cannot_run_is_incomplete_not_rejected(self) -> None:
+        good = create_mock_t3(self.root / "t3good", version="0.1.11", show_state="loaded")
+        self._write_live_runtime(version="0.1.11")
+        self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(good))
+        for code in (124, 127):
+            with self.subTest(exit_code=code):
+                broken = create_mock_t3(self.root / f"t3broken{code}", version="0.1.11", show_state="loaded", policy_check_exit=code)
+                res = self._run("verify", "--policy-path", str(self.policy_path), "--t3-bin", str(broken), "--json")
+                report = json.loads(res.stdout)
+                gated = next(c for c in report["checks"] if c["id"] == "policy.version_gated")
+                self.assertEqual(gated["status"], "INCOMPLETE", gated)
+                self.assertIn("could not run", gated["message"])
+                self.assertNotIn("rejected", gated["message"])
+                self.assertFalse(gated["details"]["policyCheckRan"])
+                self.assertIn("settings.agentFeedback.mode", gated["details"]["unverified"])
+                self.assertNotEqual(report["verdict"], "VERIFIED")
+                self.assertNotEqual(report["verdict"], "FAIL", [c for c in report["checks"] if c["status"] == "FAIL"])
+
+    def test_policy_source_path_compare_follows_same_file(self) -> None:
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")
+        self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin))
+        link = self.root / "policy-link.json"
+        link.symlink_to(self.policy_path)
+        self._write_live_runtime(source=str(link))
+        res = self._run("verify", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json")
+        item = next(c for c in json.loads(res.stdout)["checks"] if c["id"] == "runtime.server_json")
+        self.assertEqual(item["status"], "PASS", item)
 
     def test_verify_follows_t3_not_version_table(self) -> None:
         # A 0.1.11 build that accepts the 0.1.12 keys: verify expects the full profile, so a gated policy is drift.
