@@ -262,8 +262,51 @@ def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError:
         return 127, "", f"command not found: {cmd[0]}"
+    except PermissionError:
+        return 126, "", f"command not executable: {cmd[0]}"
+    except OSError as exc:
+        return 126, "", f"command could not start: {cmd[0]}: {exc}"
     except subprocess.TimeoutExpired:
         return 124, "", f"command timed out after {timeout}s"
+
+
+POLICY_CHECK_TIMEOUT = 60
+
+
+def classify_policy_check(code: int | None, timeout: int = POLICY_CHECK_TIMEOUT) -> tuple[str, str]:
+    """Sort a `t3 policy check` exit code into ("accepted" | "rejected" | "not_run", reason).
+
+    "not_run" means t3 never answered, which says nothing about the policy: 124 timed out,
+    126 not executable, 127 not found, a signal (negative code, or 128+N from a shell), or no
+    exit code at all. Every other non-zero code is t3 refusing the policy. lockdown.sh and
+    lockdown.ps1 use the same rules.
+    """
+    if code is None:
+        return "not_run", "t3 returned no exit code"
+    if code == 0:
+        return "accepted", "exit 0"
+    if code == 124:
+        return "not_run", f"timed out after {timeout}s (exit 124)"
+    if code == 126:
+        return "not_run", "t3 is not executable (exit 126)"
+    if code == 127:
+        return "not_run", "t3 was not found or could not start (exit 127)"
+    if code < 0:
+        return "not_run", f"t3 was killed by signal {-code}"
+    if 128 < code <= 192:
+        return "not_run", f"t3 was killed by signal {code - 128} (exit {code})"
+    return "rejected", f"exit {code}"
+
+
+def policy_check_hint(reason: str, bin_flag: str = "--t3-bin") -> str:
+    """What to do next after a `t3 policy check` that could not run."""
+    if "timed out" in reason:
+        return "Check that 't3 --version' answers quickly, then re-run."
+    if "not executable" in reason:
+        return f"Fix the t3 binary's permissions or pass {bin_flag} PATH to a working t3, then re-run."
+    if "not found" in reason:
+        return f"Check that the t3 binary exists and starts ('t3 --version'), or pass {bin_flag} PATH, then re-run."
+    return f"Re-run; if it happens again, check that 't3 --version' works or pass {bin_flag} PATH."
 
 
 def discover_t3_binary(explicit: str | None, t3_home: str, os_name: str) -> str | None:

@@ -21,10 +21,12 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from audit_lib import (  # noqa: E402
+    POLICY_CHECK_TIMEOUT,
     active_test_overrides,
     baseline_for_version,
     build_policy_document,
     capture_snapshot,
+    classify_policy_check,
     compute_drift,
     deep_subset_check,
     discover_t3_binary,
@@ -38,6 +40,7 @@ from audit_lib import (  # noqa: E402
     parse_env_assignments,
     parse_version,
     pid_is_alive,
+    policy_check_hint,
     read_proc_env_selected,
     run_cmd,
     test_env,
@@ -279,13 +282,14 @@ def _audit_runtime(
         _add_check(checks, "cli.discovery", "runtime", "PASS", f"Found t3 CLI: {t3_bin}")
 
         if not args.no_policy and args.policy_path and os.path.isfile(args.policy_path):
-            code, out, err = run_cmd([t3_bin, "policy", "check", args.policy_path])
+            code, out, err = run_cmd([t3_bin, "policy", "check", args.policy_path], timeout=POLICY_CHECK_TIMEOUT)
             combined = (out + "\n" + err).strip()
-            if code in (124, 126, 127):
-                # The check did not run (timeout / not executable / not found): unknown, not a rejection.
-                _add_check(checks, "policy.cli_check", "runtime", "INCOMPLETE", f"t3 policy check could not run for {args.policy_path} (exit {code}).", {"output": combined[:500]})
-            elif code != 0:
-                _add_check(checks, "policy.cli_check", "runtime", "FAIL", f"t3 policy check failed for {args.policy_path}", {"output": combined[:500]})
+            state, reason = classify_policy_check(code)
+            if state == "not_run":
+                # No answer from t3: unknown, not a rejection.
+                _add_check(checks, "policy.cli_check", "runtime", "INCOMPLETE", f"'t3 policy check' could not run on {args.policy_path}: {reason}. {policy_check_hint(reason)}", {"output": combined[:500], "policyCheckRan": False, "exitCode": code})
+            elif state == "rejected":
+                _add_check(checks, "policy.cli_check", "runtime", "FAIL", f"t3 rejected the installed policy {args.policy_path} ('t3 policy check' {reason}); T3 Code will refuse to start with it. Re-run apply.", {"output": combined[:500], "exitCode": code})
             else:
                 m_fp = re.search(r"fingerprint\s+([0-9A-Za-z_-]+)", combined)
                 installed_fp = m_fp.group(1) if m_fp else None
@@ -437,26 +441,47 @@ def _audit_drift(
     return drift
 
 
-def _t3_accepts_full_profile(t3_bin: str, baseline: dict[str, Any], profile: str) -> bool | None:
-    """True/False from `t3 policy check` on the full profile (every version-gated key).
+# How the policy step of `apply` ended (set by lockdown.sh) -> verify status.
+# A step that could not get an answer is INCOMPLETE; one that t3 or the OS refused is FAIL.
+APPLY_POLICY_STATUS = {
+    "not_run": "INCOMPLETE",
+    "no_t3": "INCOMPLETE",
+    "rejected": "FAIL",
+    "sudo": "FAIL",
+    "write_failed": "FAIL",
+}
 
-    None means the check could not run (timeout, command not found, not executable), which
-    tells nothing about which keys t3 accepts.
+
+def _report_apply_policy(checks: list[dict[str, Any]], args: argparse.Namespace) -> None:
+    status = APPLY_POLICY_STATUS.get(getattr(args, "apply_policy_status", "") or "")
+    if status is None:
+        return
+    reason = getattr(args, "apply_policy_reason", "") or "see appliedActions"
+    where = f"{args.policy_path} was not changed" if args.policy_path else "nothing was written"
+    _add_check(
+        checks,
+        "apply.policy",
+        "static",
+        status,
+        f"apply did not write the policy ({where}): {reason}",
+        {"applyPolicyStatus": args.apply_policy_status},
+    )
+
+
+def _check_full_profile(t3_bin: str, baseline: dict[str, Any], profile: str) -> tuple[str, str]:
+    """Run `t3 policy check` on the full profile (every version-gated key).
+
+    Returns (state, reason) from classify_policy_check: "accepted", "rejected" or "not_run".
     """
     doc = build_policy_document(baseline, profile, "Local", all_keys=True)
     fd, tmp = tempfile.mkstemp(prefix="t3-lockdown-full-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             json.dump(doc, fh)
-        try:
-            code, _, _ = run_cmd([t3_bin, "policy", "check", tmp])
-        except OSError:
-            return None
+        code, _, _ = run_cmd([t3_bin, "policy", "check", tmp], timeout=POLICY_CHECK_TIMEOUT)
     finally:
         os.unlink(tmp)
-    if code in (124, 126, 127):
-        return None
-    return code == 0
+    return classify_policy_check(code)
 
 
 def _same_policy_path(a: str, b: str) -> bool:
@@ -522,11 +547,13 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
     early_bin = discover_t3_binary(args.t3_bin, t3_home, args.os_name)
     early_version = None
     full_accepted: bool | None = None
+    full_reason = ""
     if early_bin:
         code, out, err = run_cmd([early_bin, "--version"])
         early_version = parse_version((out or err).strip()) if code == 0 else None
         if not args.no_policy:
-            full_accepted = _t3_accepts_full_profile(early_bin, baseline, args.profile)
+            full_state, full_reason = _check_full_profile(early_bin, baseline, args.profile)
+            full_accepted = {"accepted": True, "rejected": False}.get(full_state)
     table_omits = omitted_policy_keys(baseline, args.profile, early_version)
     if full_accepted is None and early_bin and not args.no_policy:
         # The check itself failed. That is not a rejection, so the version table is not consulted:
@@ -537,8 +564,8 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
             "policy.version_gated",
             "static",
             "INCOMPLETE",
-            f"'t3 policy check' could not run on the full '{args.profile}' profile (timed out, not found or not executable), so it is unknown which version-gated locks this t3 supports; these were not verified: {', '.join(omitted_policy_keys(baseline, args.profile, None))}. Fix the t3 binary (or pass --t3-bin) and re-run verify.",
-            {"unverified": omitted_policy_keys(baseline, args.profile, None), "t3Version": early_version, "t3AcceptsFullProfile": None, "policyCheckRan": False},
+            f"'t3 policy check' could not run on the full '{args.profile}' profile: {full_reason}. It is unknown which version-gated locks this t3 supports; these were not verified: {', '.join(omitted_policy_keys(baseline, args.profile, None))}. {policy_check_hint(full_reason)}",
+            {"unverified": omitted_policy_keys(baseline, args.profile, None), "t3Version": early_version, "t3AcceptsFullProfile": None, "policyCheckRan": False, "reason": full_reason},
         )
     elif full_accepted:
         policy_baseline = baseline
@@ -562,7 +589,7 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
                     "static",
                     "INCOMPLETE",
                     f"Could not confirm which version-gated '{args.profile}' locks this t3 supports ({', '.join(table_omits)}): "
-                    + ("t3 binary not found." if not early_bin else "t3 rejected the full profile and its version could not be read.")
+                    + ("t3 binary not found." if not early_bin else f"t3 rejected the full profile ({full_reason}) and its version could not be read.")
                     + " Pass --t3-bin pointing to a working t3 and re-run verify.",
                     {"unverified": table_omits, "t3Version": None, "t3AcceptsFullProfile": full_accepted},
                 )
@@ -572,10 +599,11 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
                     "policy.version_gated",
                     "static",
                     "INFO",
-                    f"t3 {early_version} rejected the full '{args.profile}' profile ('t3 policy check'); expecting it without {', '.join(table_omits)} (introducedIn).",
+                    f"t3 {early_version} rejected the full '{args.profile}' profile ('t3 policy check' {full_reason}); expecting it without {', '.join(table_omits)} (introducedIn).",
                     {"omitted": table_omits, "t3Version": early_version, "t3AcceptsFullProfile": False},
                 )
 
+    _report_apply_policy(checks, args)
     static_env_ok = _audit_static(checks, policy_baseline, args, userdata_dir)
     t3_bin, running_pid, runtime_pid_alive, running_version = _audit_runtime(
         checks, baseline, args, t3_home, userdata_dir, static_env_ok
@@ -724,6 +752,8 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--t3-bin", default="")
     p_ver.add_argument("--t3-home", default="")
     p_ver.add_argument("--actions-file", default="")
+    p_ver.add_argument("--apply-policy-status", default="", help=argparse.SUPPRESS)
+    p_ver.add_argument("--apply-policy-reason", default="", help=argparse.SUPPRESS)
     p_ver.add_argument("--json", action="store_true", dest="as_json")
 
     args = parser.parse_args(argv)

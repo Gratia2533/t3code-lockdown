@@ -179,6 +179,82 @@ function Invoke-NativeCapture {
   }
 }
 
+$script:PolicyCheckTimeoutSec = 60
+
+function Invoke-PolicyCheck {
+  # Run 't3 policy check FILE' with a timeout. Returns exitCode (124 on timeout, 126 when t3
+  # cannot start, 127 when it is not found, $null when no exit code came back) and output.
+  param([Parameter(Mandatory = $true)][string]$Exe, [Parameter(Mandatory = $true)][string]$File, [int]$TimeoutSec = $script:PolicyCheckTimeoutSec)
+  $quote = { param([string]$a) '"' + ($a -replace '"', '\"') + '"' }
+  $argLine = (@('policy', 'check', $File) | ForEach-Object { & $quote $_ }) -join ' '
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $ext = [IO.Path]::GetExtension($Exe).ToLowerInvariant()
+  if ($ext -eq '.cmd' -or $ext -eq '.bat') {
+    # Batch files run through cmd.exe; /s keeps the outer quotes so paths with spaces work.
+    $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $psi.Arguments = '/d /s /c "' + (& $quote $Exe) + ' ' + $argLine + '"'
+  } else {
+    $psi.FileName = $Exe
+    $psi.Arguments = $argLine
+  }
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  try {
+    $proc = [System.Diagnostics.Process]::Start($psi)
+  } catch {
+    $inner = $_.Exception
+    while ($inner.InnerException) { $inner = $inner.InnerException }
+    $native = if ($inner -is [System.ComponentModel.Win32Exception]) { $inner.NativeErrorCode } else { -1 }
+    # ERROR_FILE_NOT_FOUND (2) / ERROR_PATH_NOT_FOUND (3) -> not found; anything else -> could not start.
+    $code = if ($native -eq 2 -or $native -eq 3 -or -not (Test-Path -LiteralPath $Exe)) { 127 } else { 126 }
+    return [ordered]@{ exitCode = $code; output = $inner.Message }
+  }
+  $outTask = $proc.StandardOutput.ReadToEndAsync()
+  $errTask = $proc.StandardError.ReadToEndAsync()
+  if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+    try {
+      if ($env:OS -eq 'Windows_NT') { & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null } else { $proc.Kill() }
+    } catch { }
+    return [ordered]@{ exitCode = 124; output = "timed out after ${TimeoutSec}s" }
+  }
+  $proc.WaitForExit()
+  $code = $null
+  try { $code = $proc.ExitCode } catch { $code = $null }
+  return [ordered]@{ exitCode = $code; output = ($outTask.Result + $errTask.Result) }
+}
+
+function Get-PolicyCheckResult {
+  # Same three states as classify_policy_check in audit_lib.py: accepted, rejected, not_run.
+  param($ExitCode, [int]$TimeoutSec = $script:PolicyCheckTimeoutSec)
+  if ($null -eq $ExitCode) { return [ordered]@{ state = 'not_run'; reason = 't3 returned no exit code' } }
+  $c = [int]$ExitCode
+  if ($c -eq 0) { return [ordered]@{ state = 'accepted'; reason = 'exit 0' } }
+  if ($c -eq 124) { return [ordered]@{ state = 'not_run'; reason = "timed out after ${TimeoutSec}s (exit 124)" } }
+  if ($c -eq 126) { return [ordered]@{ state = 'not_run'; reason = 't3 is not executable (exit 126)' } }
+  if ($c -eq 127) { return [ordered]@{ state = 'not_run'; reason = 't3 was not found or could not start (exit 127)' } }
+  return [ordered]@{ state = 'rejected'; reason = "exit $c" }
+}
+
+function Get-PolicyCheckHint {
+  param([string]$Reason)
+  if ($Reason -like '*timed out*') { return "Check that 't3 --version' answers quickly, then re-run." }
+  if ($Reason -like '*not executable*') { return 'Check that the t3 binary can run (permissions, antivirus block) or pass -T3Bin PATH to a working t3, then re-run.' }
+  if ($Reason -like '*not found*') { return "Check that the t3 binary exists and starts ('t3 --version'), or pass -T3Bin PATH, then re-run." }
+  return "Re-run; if it happens again, check that 't3 --version' works or pass -T3Bin PATH."
+}
+
+function Get-FirstLine {
+  param([string]$Text)
+  $line = @(([string]$Text) -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+  if ($line.Count -eq 0) { return 'no output' }
+  # Without t3's log prefix ("[10:07:47.534] ERROR (#2): ").
+  $l = ($line[0].Trim() -replace '^\[[0-9:.]+\]\s+', '') -replace '^[A-Z]+ \(#[0-9]+\):\s+', ''
+  if ($l.Length -gt 200) { $l = $l.Substring(0, 200) }
+  return $l
+}
+
 function Test-SamePolicyPath {
   # Whether two policy paths name the same file. On Windows paths are case-insensitive and
   # '/' and '\' are the same separator, so C:\ProgramData\T3Code\policy.json and

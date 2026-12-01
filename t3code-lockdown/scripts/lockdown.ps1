@@ -11,10 +11,10 @@ T3 Code lockdown for Windows (PowerShell 5.1+ / 7+).
 
 Exit codes (Apply / Verify):
   0  = VERIFIED        (all static, runtime, process, and drift checks passed)
-  1  = FAIL            (missing/wrong config, conflict, or forbidden process)
+  1  = FAIL            (missing/wrong config, conflict, t3 rejected the policy, policy not written, or forbidden process)
   10 = PENDING_RESTART (disk config valid, but T3 Code not running or needs restart/re-login)
   20 = DRIFT_DETECTED  (unaudited T3 Code version or policy schema/CLI drift detected)
-  30 = INCOMPLETE      (required verifier/t3 binary unavailable, or WSL side not checked yet)
+  30 = INCOMPLETE      (required verifier/t3 binary unavailable, 't3 policy check' could not run, or WSL side not checked yet)
 
 Idempotent. Backs up / renames before changing. Never touches firewall, hosts, or processes.
 #>
@@ -79,6 +79,18 @@ function Set-UserEnv {
   }
 }
 
+# How the policy step of Apply ended; Invoke-LockdownVerify turns an aborted write into a check.
+$script:ApplyPolicyStatus = ''
+$script:ApplyPolicyReason = ''
+$ApplyPolicyStatusMap = @{ not_run = 'INCOMPLETE'; no_t3 = 'INCOMPLETE'; rejected = 'FAIL'; not_elevated = 'FAIL'; write_failed = 'FAIL' }
+
+function Set-PolicyAbort {
+  param([string]$Status, [string]$Reason)
+  $script:ApplyPolicyStatus = $Status
+  $script:ApplyPolicyReason = $Reason
+  Log-Action "[policy] ABORTED: $Reason"
+}
+
 function Set-WindowsPolicy {
   if ($Backend -eq 'Wsl') {
     if (Test-Path $RegKey) { Log-Action "[policy] WARNING: registry/GPO policy exists at $RegKey (not modified; server will run on Windows instead of WSL)" }
@@ -90,11 +102,11 @@ function Set-WindowsPolicy {
     return
   }
 
-  if (Test-Path $RegKey) { Log-Action "[policy] SKIPPED: registry/GPO policy already exists at $RegKey (coexistence breaks T3 Code startup)"; return }
-  if (-not $IsAdmin) { Log-Action '[policy] WARNING: not elevated; re-run in Administrator PowerShell to write Windows policy'; return }
+  if (Test-Path $RegKey) { $script:ApplyPolicyStatus = 'skipped'; Log-Action "[policy] SKIPPED: registry/GPO policy already exists at $RegKey (coexistence breaks T3 Code startup)"; return }
 
   # t3 itself decides which keys it accepts: try the full policy first, and leave out the
   # version-gated keys (baseline introducedIn) only when 't3 policy check' rejects it.
+  # Three outcomes, as in verify: accepted, rejected (t3 answered no), not_run (no answer).
   $exe = Find-T3Binary -ExplicitBin $T3Bin -HomeDir $T3Home
   $t3Version = Get-T3Version -ExePath $exe
   $fullJson = New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $ProfileSpec -OrgName $Organization
@@ -106,33 +118,62 @@ function Set-WindowsPolicy {
   Write-Utf8NoBom -Path $tmpFile -Content $fullJson
   try {
     if ($exe) {
-      $chk = Invoke-NativeCapture -Exe $exe -Arguments @('policy', 'check', $tmpFile)
-      if ($chk.exitCode -ne 0) {
-        $fallbackOk = $false
-        if ($gatedJson -ne $fullJson) {
-          Write-Utf8NoBom -Path $tmpFile -Content $gatedJson
-          $chk2 = Invoke-NativeCapture -Exe $exe -Arguments @('policy', 'check', $tmpFile)
-          $fallbackOk = ($chk2.exitCode -eq 0)
+      $chk = Invoke-PolicyCheck -Exe $exe -File $tmpFile
+      $res = Get-PolicyCheckResult -ExitCode $chk.exitCode
+      if ($res.state -eq 'not_run') {
+        # Not an answer from t3, so the version-gated fallback is not tried either.
+        Set-PolicyAbort 'not_run' "'t3 policy check' could not run on the generated '$ProfileKey' policy: $($res.reason). Nothing was written. $(Get-PolicyCheckHint $res.reason)"
+        return
+      }
+      if ($res.state -eq 'rejected') {
+        $fullWhy = "$($res.reason): $(Get-FirstLine $chk.output)"
+        if ($gatedJson -eq $fullJson) {
+          Set-PolicyAbort 'rejected' "t3 $versionLabel rejected the generated '$ProfileKey' policy ($fullWhy). Nothing was written. Check that this T3 Code version is supported (see auditedVersions in references\baseline.json)."
+          return
         }
-        if (-not $fallbackOk) { Log-Action "[policy] ABORTED: 't3 policy check' rejected generated '$ProfileKey' policy (not written)"; return }
+        Write-Utf8NoBom -Path $tmpFile -Content $gatedJson
+        $chk2 = Invoke-PolicyCheck -Exe $exe -File $tmpFile
+        $res2 = Get-PolicyCheckResult -ExitCode $chk2.exitCode
+        if ($res2.state -eq 'not_run') {
+          Set-PolicyAbort 'not_run' "t3 $versionLabel rejected the full '$ProfileKey' policy ($($res.reason)), then 't3 policy check' could not run on the version-gated policy: $($res2.reason). Nothing was written. $(Get-PolicyCheckHint $res2.reason)"
+          return
+        }
+        if ($res2.state -eq 'rejected') {
+          Set-PolicyAbort 'rejected' "t3 $versionLabel rejected both the full '$ProfileKey' policy ($fullWhy) and the version-gated one ($($res2.reason): $(Get-FirstLine $chk2.output)). Nothing was written. Check that this T3 Code version is supported (see auditedVersions in references\baseline.json)."
+          return
+        }
         $expectedJson = $gatedJson
-        Log-Action "[policy] t3 $versionLabel rejected the full '$ProfileKey' policy; writing it without the keys this version does not know (see policy.version_gated)"
+        Log-Action "[policy] t3 $versionLabel rejected the full '$ProfileKey' policy ($fullWhy); writing it without the keys this version does not know (see policy.version_gated)"
       }
     } elseif (-not $AllowUnvalidatedPolicy) {
-      Log-Action '[policy] ABORTED: t3 binary not found; refusing to write unvalidated policy (pass -T3Bin PATH or -AllowUnvalidatedPolicy to override)'
+      Set-PolicyAbort 'no_t3' 't3 binary not found; refusing to write an unvalidated policy. Nothing was written. Pass -T3Bin PATH, or -AllowUnvalidatedPolicy to override.'
       return
     } else {
       # No t3 to ask: leave out version-gated keys so an older T3 Code can still start. Verify reports INCOMPLETE.
       $expectedJson = $gatedJson
       Log-Action "[policy] WARNING: t3 binary not found; writing policy without 't3 policy check' and without version-gated keys (-AllowUnvalidatedPolicy)"
     }
-    New-Item -ItemType Directory -Force -Path $PolicyDir | Out-Null
-    if (Test-Path -LiteralPath $PolicyPath) {
-      if ((Read-Utf8Text $PolicyPath).Trim() -eq $expectedJson.Trim()) { Log-Action "[policy] $PolicyPath already up to date for '$ProfileKey' profile (unchanged)"; return }
-      Copy-Item -LiteralPath $PolicyPath -Destination "$PolicyPath.bak-$Stamp"
-      Log-Action "[policy] backup: $PolicyPath.bak-$Stamp"
+    if ((Test-Path -LiteralPath $PolicyPath) -and ((Read-Utf8Text $PolicyPath).Trim() -eq $expectedJson.Trim())) {
+      $script:ApplyPolicyStatus = 'unchanged'
+      Log-Action "[policy] $PolicyPath already up to date for '$ProfileKey' profile (unchanged)"
+      return
     }
-    Write-Utf8NoBom -Path $PolicyPath -Content $expectedJson
+    if (-not $IsAdmin) {
+      Set-PolicyAbort 'not_elevated' "writing $PolicyPath needs Administrator rights. Nothing was written. Re-run in an Administrator PowerShell."
+      return
+    }
+    try {
+      New-Item -ItemType Directory -Force -Path $PolicyDir | Out-Null
+      if (Test-Path -LiteralPath $PolicyPath) {
+        Copy-Item -LiteralPath $PolicyPath -Destination "$PolicyPath.bak-$Stamp"
+        Log-Action "[policy] backup: $PolicyPath.bak-$Stamp"
+      }
+      Write-Utf8NoBom -Path $PolicyPath -Content $expectedJson
+    } catch {
+      Set-PolicyAbort 'write_failed' "could not write $PolicyPath ($($_.Exception.Message)). The previous policy, if any, is unchanged or in $PolicyPath.bak-$Stamp."
+      return
+    }
+    $script:ApplyPolicyStatus = 'written'
     Log-Action "[policy] wrote $PolicyPath (profile: $ProfileKey, org: $Organization)"
   } finally {
     Remove-Item -LiteralPath $tmpFile -Force -ErrorAction SilentlyContinue
@@ -146,6 +187,11 @@ function Invoke-LockdownVerify {
     $item = [ordered]@{ id = $Id; category = $Category; status = $Status; message = $Message }
     if ($null -ne $Details) { $item['details'] = $Details }
     $checks.Add($item)
+  }
+
+  if ($Mode -eq 'Apply' -and $ApplyPolicyStatusMap.ContainsKey($script:ApplyPolicyStatus)) {
+    $reason = if ($script:ApplyPolicyReason) { $script:ApplyPolicyReason } else { 'see appliedActions' }
+    Add-Check 'apply.policy' 'static' $ApplyPolicyStatusMap[$script:ApplyPolicyStatus] "Apply did not write the policy ($PolicyPath was not changed): $reason" @{ applyPolicyStatus = $script:ApplyPolicyStatus }
   }
 
   # --- 1. STATIC CHECKS ---
@@ -188,15 +234,17 @@ function Invoke-LockdownVerify {
     $earlyExe = Find-T3Binary -ExplicitBin $T3Bin -HomeDir $T3Home
     $earlyVersion = Get-T3Version -ExePath $earlyExe
     $fullAccepted = $null
+    $fullReason = ''
     if ($earlyExe) {
       $fullTmp = Join-Path ([IO.Path]::GetTempPath()) ("t3-lockdown-full-" + [Guid]::NewGuid().ToString('N') + '.json')
       try {
         Write-Utf8NoBom -Path $fullTmp -Content (New-PolicyJson -BaselineObj $Baseline -ProfileSpecObj $Baseline['profiles'][$ProfileKey] -OrgName 'Local')
-        $fullChk = Invoke-NativeCapture -Exe $earlyExe -Arguments @('policy', 'check', $fullTmp)
-        # 124/126/127 or no exit code: the check did not run, which is not a rejection.
-        if ($null -eq $fullChk.exitCode -or @(124, 126, 127) -contains [int]$fullChk.exitCode) { $fullAccepted = $null }
-        else { $fullAccepted = ([int]$fullChk.exitCode -eq 0) }
-      } catch { $fullAccepted = $null } finally { Remove-Item -LiteralPath $fullTmp -Force -ErrorAction SilentlyContinue }
+        $fullChk = Invoke-PolicyCheck -Exe $earlyExe -File $fullTmp
+        $fullRes = Get-PolicyCheckResult -ExitCode $fullChk.exitCode
+        $fullReason = $fullRes.reason
+        # not_run (timeout / not executable / not found / no exit code) is not a rejection.
+        $fullAccepted = if ($fullRes.state -eq 'accepted') { $true } elseif ($fullRes.state -eq 'rejected') { $false } else { $null }
+      } catch { $fullAccepted = $null; $fullReason = "the check could not start ($($_.Exception.Message))" } finally { Remove-Item -LiteralPath $fullTmp -Force -ErrorAction SilentlyContinue }
     }
     $omitted = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $earlyVersion
     if ($null -eq $fullAccepted -and $earlyExe) {
@@ -204,7 +252,7 @@ function Invoke-LockdownVerify {
       # the version-gated locks are reported as unverified (INCOMPLETE), neither passed nor failed.
       $policyBaseline = Get-BaselineForVersion -BaselineObj $Baseline -Version $null -ForPolicy
       $allGated = Get-OmittedPolicyKeys -BaselineObj $Baseline -ProfileKey $ProfileKey -Version $null
-      Add-Check 'policy.version_gated' 'static' 'INCOMPLETE' "'t3 policy check' could not run on the full '$ProfileKey' profile (timed out, not found or not executable), so it is unknown which version-gated locks this t3 supports; these were not verified: $($allGated -join ', '). Fix the t3 binary (or pass -T3Bin) and re-run verify." @{ unverified = @($allGated); t3Version = $earlyVersion; t3AcceptsFullProfile = $null; policyCheckRan = $false }
+      Add-Check 'policy.version_gated' 'static' 'INCOMPLETE' "'t3 policy check' could not run on the full '$ProfileKey' profile: $fullReason. It is unknown which version-gated locks this t3 supports; these were not verified: $($allGated -join ', '). $(Get-PolicyCheckHint $fullReason)" @{ unverified = @($allGated); t3Version = $earlyVersion; t3AcceptsFullProfile = $null; policyCheckRan = $false; reason = $fullReason }
     } elseif ($fullAccepted -eq $true) {
       $policyBaseline = $Baseline
       if ($omitted.Count -gt 0) {
@@ -216,10 +264,10 @@ function Invoke-LockdownVerify {
       if ($omitted.Count -gt 0) {
         if (-not $earlyVersion) {
           # Never relax silently: without a readable version these locks cannot be required or ruled out.
-          $why = if (-not $earlyExe) { 't3 binary not found.' } else { 't3 rejected the full profile and its version could not be read.' }
+          $why = if (-not $earlyExe) { 't3 binary not found.' } else { "t3 rejected the full profile ($fullReason) and its version could not be read." }
           Add-Check 'policy.version_gated' 'static' 'INCOMPLETE' "Could not confirm which version-gated '$ProfileKey' locks this t3 supports ($($omitted -join ', ')): $why Pass -T3Bin pointing to a working t3 and re-run verify." @{ unverified = @($omitted); t3Version = $null; t3AcceptsFullProfile = $fullAccepted }
         } else {
-          Add-Check 'policy.version_gated' 'static' 'INFO' "t3 $earlyVersion rejected the full '$ProfileKey' profile ('t3 policy check'); expecting it without $($omitted -join ', ') (introducedIn)." @{ omitted = @($omitted); t3Version = $earlyVersion; t3AcceptsFullProfile = $false }
+          Add-Check 'policy.version_gated' 'static' 'INFO' "t3 $earlyVersion rejected the full '$ProfileKey' profile ('t3 policy check' $fullReason); expecting it without $($omitted -join ', ') (introducedIn)." @{ omitted = @($omitted); t3Version = $earlyVersion; t3AcceptsFullProfile = $false }
         }
       }
     }
@@ -327,12 +375,13 @@ function Invoke-LockdownVerify {
       Add-Check 'cli.discovery' 'runtime' 'PASS' "Found t3 CLI: $t3Exe"
 
       if ($hasFile) {
-        $chk = Invoke-NativeCapture -Exe $t3Exe -Arguments @('policy', 'check', $PolicyPath)
-        if ($null -eq $chk.exitCode -or @(124, 126, 127) -contains [int]$chk.exitCode) {
-          # The check did not run (timeout / not executable / not found): unknown, not a rejection.
-          Add-Check 'policy.cli_check' 'runtime' 'INCOMPLETE' "t3 policy check could not run for $PolicyPath (exit $($chk.exitCode))." @{ output = ([string]$chk.output).Trim() }
+        $chk = Invoke-PolicyCheck -Exe $t3Exe -File $PolicyPath
+        $chkRes = Get-PolicyCheckResult -ExitCode $chk.exitCode
+        if ($chkRes.state -eq 'not_run') {
+          # No answer from t3: unknown, not a rejection.
+          Add-Check 'policy.cli_check' 'runtime' 'INCOMPLETE' "'t3 policy check' could not run on ${PolicyPath}: $($chkRes.reason). $(Get-PolicyCheckHint $chkRes.reason)" @{ output = ([string]$chk.output).Trim(); policyCheckRan = $false; exitCode = $chk.exitCode }
         }
-        elseif ($chk.exitCode -ne 0) { Add-Check 'policy.cli_check' 'runtime' 'FAIL' "t3 policy check failed for $PolicyPath" @{ output = $chk.output.Trim() } }
+        elseif ($chkRes.state -eq 'rejected') { Add-Check 'policy.cli_check' 'runtime' 'FAIL' "t3 rejected the installed policy $PolicyPath ('t3 policy check' $($chkRes.reason)); T3 Code will refuse to start with it. Re-run Apply." @{ output = ([string]$chk.output).Trim(); exitCode = $chk.exitCode } }
         else {
           if ($chk.output -match 'fingerprint\s+([0-9A-Za-z_-]+)') { $installedFp = $Matches[1] }
           Add-Check 'policy.cli_check' 'runtime' 'PASS' "t3 policy check passed (fingerprint: $(if ($installedFp) { $installedFp } else { 'unknown' }))."

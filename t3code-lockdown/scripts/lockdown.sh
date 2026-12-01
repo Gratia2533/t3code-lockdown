@@ -8,10 +8,12 @@
 #
 # Exit codes (verify / apply):
 #   0  = VERIFIED        (all static, runtime, network, and drift checks passed)
-#   1  = FAIL            (missing/wrong/overridden config, conflict, or forbidden process)
+#   1  = FAIL            (missing/wrong/overridden config, conflict, t3 rejected the policy,
+#                        policy not written, or forbidden process)
 #   10 = PENDING_RESTART (disk config valid, but T3 Code not running or needs restart)
 #   20 = DRIFT_DETECTED  (unaudited T3 Code version or schema/CLI changes detected)
-#   30 = INCOMPLETE      (required verification dependency or t3 binary unavailable)
+#   30 = INCOMPLETE      (required verification dependency or t3 binary unavailable, or
+#                        't3 policy check' could not run: timeout, not executable, not found)
 #
 # Idempotent. Backs up every file before modifying it. Never touches firewall/hosts/processes.
 # Writing the policy needs sudo, run as 'sudo -n' (fails fast). Use --interactive-sudo to get a prompt.
@@ -27,7 +29,7 @@ if [ $# -gt 0 ]; then
   case "$1" in
     apply|verify|rollback|snapshot) MODE="$1"; shift ;;
     -h|--help)
-      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
   esac
@@ -60,7 +62,7 @@ while [ $# -gt 0 ]; do
     --t3-bin)                   need_arg "$@"; T3_BIN_ARG="$2"; shift 2 ;;
     --json)                     AS_JSON=1; shift ;;
     -h|--help)
-      sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'
+      sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
       exit 0
       ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
@@ -281,9 +283,65 @@ discover_t3_for_apply() {
   if [ -n "$candidate" ] && [ -x "$candidate" ]; then printf '%s' "$candidate"; return; fi
 }
 
+# How the policy step of apply ended; passed to verify so the verdict reflects an aborted write.
+# One of: written, unchanged, skipped, not_run, rejected, no_t3, sudo, write_failed.
+APPLY_POLICY_STATUS=""
+APPLY_POLICY_REASON=""
+POLICY_CHECK_TIMEOUT=60
+
+# Run `t3 policy check FILE` and sort the result into three states, the same ones verify uses:
+#   accepted  - exit 0
+#   rejected  - t3 ran and refused the policy (any other exit code)
+#   not_run   - the check never got an answer: 124 timed out, 126 not executable, 127 not found,
+#               128+N killed by signal N
+# Sets PC_STATE, PC_REASON (short reason) and PC_DETAIL (first line of t3's output).
+run_policy_check() {
+  local bin="$1" file="$2" rc=0 out="" tbin=""
+  if command -v timeout >/dev/null 2>&1; then tbin="timeout"
+  elif command -v gtimeout >/dev/null 2>&1; then tbin="gtimeout"; fi
+  if [ -n "$tbin" ]; then
+    out="$("$tbin" "$POLICY_CHECK_TIMEOUT" "$bin" policy check "$file" 2>&1)" || rc=$?
+  else
+    out="$("$bin" policy check "$file" 2>&1)" || rc=$?
+  fi
+  # First non-empty line, without t3's log prefix ("[10:07:47.534] ERROR (#2): ").
+  PC_DETAIL="$(printf '%s\n' "$out" | grep -m1 -v '^[[:space:]]*$' | sed -E 's/^\[[0-9:.]+\] +//; s/^[A-Z]+ \(#[0-9]+\): +//' | cut -c1-200 || true)"
+  case "$rc" in
+    0) PC_STATE=accepted; PC_REASON="exit 0" ;;
+    124) PC_STATE=not_run; PC_REASON="timed out after ${POLICY_CHECK_TIMEOUT}s (exit 124)" ;;
+    126) PC_STATE=not_run; PC_REASON="t3 is not executable (exit 126)" ;;
+    127) PC_STATE=not_run; PC_REASON="t3 was not found or could not start (exit 127)" ;;
+    *)
+      if [ "$rc" -gt 128 ] && [ "$rc" -le 192 ]; then
+        PC_STATE=not_run; PC_REASON="t3 was killed by signal $((rc - 128)) (exit $rc)"
+      else
+        PC_STATE=rejected; PC_REASON="exit $rc"
+      fi
+      ;;
+  esac
+}
+
+# What to do next, for a check that could not run.
+policy_check_hint() {
+  case "$1" in
+    *"timed out"*) printf '%s' "Check that '$2 --version' answers quickly, then re-run apply." ;;
+    *"not executable"*) printf '%s' "Fix the permissions of $2 (chmod +x) or pass --t3-bin PATH to a working t3, then re-run apply." ;;
+    *"not found"*) printf '%s' "Check that $2 exists and starts ('$2 --version'), or pass --t3-bin PATH, then re-run apply." ;;
+    *) printf '%s' "Re-run apply; if it happens again, check that '$2 --version' works or pass --t3-bin PATH." ;;
+  esac
+}
+
+policy_abort() {
+  # $1 status, $2 reason (also logged)
+  APPLY_POLICY_STATUS="$1"
+  APPLY_POLICY_REASON="$2"
+  log_action "[policy] ABORTED: $2"
+}
+
 apply_policy() {
   if [ "$NO_POLICY" = 1 ] || [ -z "$POLICY_PATH" ]; then
     log_action "[policy] skipped (--no-policy or no policy path for $OS)"
+    APPLY_POLICY_STATUS=skipped
     return 0
   fi
   # Guard against macOS MDM profile conflict (T3 Code refuses to start if both exist).
@@ -294,6 +352,7 @@ apply_policy() {
     fi
     if [ -e "$mdm_plist" ]; then
       log_action "[policy] SKIPPED: macOS MDM profile exists at $mdm_plist (coexistence breaks T3 Code startup; use --no-policy or coordinate with MDM)"
+      APPLY_POLICY_STATUS=skipped
       return 0
     fi
   fi
@@ -312,18 +371,45 @@ apply_policy() {
 
   # Pre-validate policy with t3 CLI before deploying so we never write a startup-breaking policy.
   if [ -n "$t3_bin" ]; then
-    if ! "$t3_bin" policy check "$tmp" >/dev/null 2>&1; then
-      if ! cmp -s "$tmp" "$tmp_gated" && "$t3_bin" policy check "$tmp_gated" >/dev/null 2>&1; then
-        log_action "[policy] t3 ${t3_version:-(version unknown)} rejected the full '$PROFILE' policy; writing it without the keys this version does not know (see policy.version_gated)"
-        mv -f "$tmp_gated" "$tmp"
-      else
-        log_action "[policy] ABORTED: 't3 policy check' rejected generated '$PROFILE' policy (not written)"
+    local tver="${t3_version:-(version unknown)}" full_reason full_detail
+    run_policy_check "$t3_bin" "$tmp"
+    case "$PC_STATE" in
+      accepted) ;;
+      not_run)
+        # Not an answer from t3, so the version-gated fallback is not tried either.
+        policy_abort not_run "'t3 policy check' could not run on the generated '$PROFILE' policy: $PC_REASON. Nothing was written. $(policy_check_hint "$PC_REASON" "$t3_bin")"
         rm -f "$tmp" "$tmp_gated"
         return 1
-      fi
-    fi
+        ;;
+      rejected)
+        full_reason="$PC_REASON"
+        full_detail="${PC_DETAIL:-no output}"
+        if cmp -s "$tmp" "$tmp_gated"; then
+          policy_abort rejected "t3 $tver rejected the generated '$PROFILE' policy ($full_reason: $full_detail). Nothing was written. Check that this T3 Code version is supported (see auditedVersions in references/baseline.json)."
+          rm -f "$tmp" "$tmp_gated"
+          return 1
+        fi
+        run_policy_check "$t3_bin" "$tmp_gated"
+        case "$PC_STATE" in
+          accepted)
+            log_action "[policy] t3 $tver rejected the full '$PROFILE' policy ($full_reason: $full_detail); writing it without the keys this version does not know (see policy.version_gated)"
+            mv -f "$tmp_gated" "$tmp"
+            ;;
+          not_run)
+            policy_abort not_run "t3 $tver rejected the full '$PROFILE' policy ($full_reason), then 't3 policy check' could not run on the version-gated policy: $PC_REASON. Nothing was written. $(policy_check_hint "$PC_REASON" "$t3_bin")"
+            rm -f "$tmp" "$tmp_gated"
+            return 1
+            ;;
+          *)
+            policy_abort rejected "t3 $tver rejected both the full '$PROFILE' policy ($full_reason: $full_detail) and the version-gated one ($PC_REASON: ${PC_DETAIL:-no output}). Nothing was written. Check that this T3 Code version is supported (see auditedVersions in references/baseline.json)."
+            rm -f "$tmp" "$tmp_gated"
+            return 1
+            ;;
+        esac
+        ;;
+    esac
   elif [ "$ALLOW_UNVALIDATED_POLICY" != "1" ]; then
-    log_action "[policy] ABORTED: t3 binary not found; refusing to write unvalidated policy (pass --t3-bin PATH or --allow-unvalidated-policy to override)"
+    policy_abort no_t3 "t3 binary not found; refusing to write an unvalidated policy. Nothing was written. Pass --t3-bin PATH, or --allow-unvalidated-policy to override."
     rm -f "$tmp" "$tmp_gated"
     return 1
   else
@@ -335,21 +421,38 @@ apply_policy() {
 
   if [ -f "$POLICY_PATH" ] && cmp -s "$tmp" "$POLICY_PATH"; then
     log_action "[policy] $POLICY_PATH already up to date for '$PROFILE' profile (unchanged)"
+    APPLY_POLICY_STATUS=unchanged
     rm -f "$tmp"
     return 0
   fi
 
   if ! ensure_sudo; then
+    APPLY_POLICY_STATUS=sudo
+    APPLY_POLICY_REASON="writing $POLICY_PATH needs sudo, but sudo wants a password (nothing was written)"
     rm -f "$tmp"
     return 1
   fi
-  $SUDO mkdir -p "$(dirname "$POLICY_PATH")"
+  # apply_policy runs under '|| true', where set -e is off, so every write is checked by hand.
+  if ! $SUDO mkdir -p "$(dirname "$POLICY_PATH")"; then
+    policy_abort write_failed "could not create $(dirname "$POLICY_PATH"). Nothing was written."
+    rm -f "$tmp"
+    return 1
+  fi
   if [ -f "$POLICY_PATH" ]; then
-    $SUDO cp -p "$POLICY_PATH" "$POLICY_PATH.bak-$TS"
+    if ! $SUDO cp -p "$POLICY_PATH" "$POLICY_PATH.bak-$TS"; then
+      policy_abort write_failed "could not back up $POLICY_PATH to $POLICY_PATH.bak-$TS. Nothing was written."
+      rm -f "$tmp"
+      return 1
+    fi
     log_action "[policy] backup: $POLICY_PATH.bak-$TS"
   fi
-  $SUDO install -m 0644 "$tmp" "$POLICY_PATH"
+  if ! $SUDO install -m 0644 "$tmp" "$POLICY_PATH"; then
+    policy_abort write_failed "could not write $POLICY_PATH. The previous policy, if any, is unchanged."
+    rm -f "$tmp"
+    return 1
+  fi
   rm -f "$tmp"
+  APPLY_POLICY_STATUS=written
   log_action "[policy] wrote $POLICY_PATH (profile: $PROFILE, org: $ORG)"
 }
 
@@ -367,6 +470,7 @@ run_verify() {
   [ "$NO_POLICY" = 1 ] && cmd+=(--no-policy)
   [ -n "$T3_BIN_ARG" ] && cmd+=(--t3-bin "$T3_BIN_ARG")
   [ -n "$ACTIONS_FILE" ] && cmd+=(--actions-file "$ACTIONS_FILE")
+  [ -n "$APPLY_POLICY_STATUS" ] && cmd+=(--apply-policy-status "$APPLY_POLICY_STATUS" --apply-policy-reason "$APPLY_POLICY_REASON")
   [ "$AS_JSON" = 1 ] && cmd+=(--json)
   "${cmd[@]}"
 }

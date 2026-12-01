@@ -86,6 +86,7 @@ def create_mock_t3(
     version_output: str | None = None,
     unknown_keys: list[str] | None = None,
     policy_check_exit: int | None = None,
+    gated_check_exit: int | None = None,
 ) -> Path:
     ver_admx, ver_cli, ver_pol = surfaces_for(version)
     admx_xml = build_admx(admx_policies if admx_policies is not None else ver_admx)
@@ -111,6 +112,7 @@ def create_mock_t3(
         "policy_help": policy_help,
         "reject_policy": reject_policy,
         "policy_check_exit": policy_check_exit,
+        "gated_check_exit": gated_check_exit,
         "unknown_keys": unknown_keys if unknown_keys is not None else unknown_policy_keys_for(version),
         "version_output": version_output if version_output is not None else f"t3 v{version}",
     }
@@ -134,13 +136,21 @@ def create_mock_t3(
             sys.exit(0)
         if args[:2] == ["policy", "check"]:
             if cfg["policy_check_exit"] is not None:
-                # Simulates a check that never ran: 124 = timed out (as timeout(1) reports), 127 = not found.
+                # Simulates a check that never ran: 124 = timed out (as timeout(1) reports), 127 = not found;
+                # a negative value kills the mock with that signal.
                 print("t3: policy check could not run", file=sys.stderr)
+                if cfg["policy_check_exit"] < 0:
+                    import signal
+                    os.kill(os.getpid(), -cfg["policy_check_exit"])
                 sys.exit(cfg["policy_check_exit"])
             if cfg["reject_policy"]:
                 print("ERROR: ManagedPolicyFileError: rejected", file=sys.stderr)
                 sys.exit(1)
             doc = json.load(open(args[2], encoding="utf-8"))
+            has_unknown = any(k.split(".", 1)[1] in (doc.get(k.split(".", 1)[0]) or {{}}) for k in cfg["unknown_keys"])
+            if cfg["gated_check_exit"] is not None and not has_unknown:
+                print("t3: policy check could not run", file=sys.stderr)
+                sys.exit(cfg["gated_check_exit"])
             for key in cfg["unknown_keys"]:
                 section, name = key.split(".", 1)
                 if name in (doc.get(section) or {{}}):
@@ -761,6 +771,92 @@ class LockdownUnixTests(unittest.TestCase):
         self.assertEqual(gated["status"], "INCOMPLETE")
         self.assertIn("settings.agentFeedback.mode", gated["details"]["unverified"])
         self.assertNotEqual(report["verdict"], "VERIFIED")
+
+    def _apply_report(self, t3_bin: Path, *extra: str, env_extra: dict[str, str] | None = None) -> dict:
+        res = self._run("apply", "--policy-path", str(self.policy_path), "--t3-bin", str(t3_bin), "--json", *extra, env_extra=env_extra)
+        return json.loads(res.stdout)
+
+    @staticmethod
+    def _check(report: dict, check_id: str) -> dict | None:
+        return next((c for c in report["checks"] if c["id"] == check_id), None)
+
+    def test_apply_policy_check_that_cannot_run_says_so(self) -> None:
+        cases = {124: "timed out", 126: "not executable", 127: "not found", -9: "killed by signal 9"}
+        for code, word in cases.items():
+            with self.subTest(exit_code=code):
+                if self.policy_path.exists():
+                    self.policy_path.unlink()
+                t3_bin = create_mock_t3(self.root / f"t3-apply-{code}", show_state="loaded", policy_check_exit=code)
+                report = self._apply_report(t3_bin)
+                acts = "\n".join(report["appliedActions"])
+                self.assertFalse(self.policy_path.exists(), acts)
+                self.assertIn("ABORTED: 't3 policy check' could not run", acts)
+                self.assertIn(word, acts)
+                self.assertIn("Nothing was written", acts)
+                self.assertIn("re-run apply", acts.lower())
+                self.assertNotIn("rejected", acts)
+                apply_check = self._check(report, "apply.policy")
+                self.assertIsNotNone(apply_check)
+                self.assertEqual(apply_check["status"], "INCOMPLETE")
+                self.assertEqual(apply_check["details"]["applyPolicyStatus"], "not_run")
+                self.assertFalse(report["safeToClaimLocked"])
+
+    def test_apply_keeps_existing_policy_when_check_cannot_run(self) -> None:
+        good = create_mock_t3(self.root / "t3good", show_state="loaded")
+        self._apply_report(good)
+        before = self.policy_path.read_text(encoding="utf-8")
+        broken = create_mock_t3(self.root / "t3broken", show_state="loaded", policy_check_exit=127)
+        report = self._apply_report(broken, "--profile", "strict")
+        self.assertEqual(self.policy_path.read_text(encoding="utf-8"), before)
+        self.assertEqual(self._check(report, "apply.policy")["status"], "INCOMPLETE")
+        self.assertNotEqual(report["verdict"], "VERIFIED")
+        self.assertEqual(self._check(report, "policy.cli_check")["status"], "INCOMPLETE")
+
+    def test_apply_explicit_rejection_says_rejected_with_t3_message(self) -> None:
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded", reject_policy=True)
+        report = self._apply_report(t3_bin)
+        acts = "\n".join(report["appliedActions"])
+        self.assertFalse(self.policy_path.exists())
+        self.assertIn("ABORTED: t3", acts)
+        self.assertIn("rejected", acts)
+        self.assertIn("exit 1", acts)
+        self.assertIn("ManagedPolicyFileError", acts)
+        self.assertNotIn("could not run", acts)
+        self.assertEqual(self._check(report, "apply.policy")["status"], "FAIL")
+        self.assertEqual(report["verdict"], "FAIL")
+
+    def test_apply_fallback_check_that_cannot_run(self) -> None:
+        # 0.1.11 rejects the full policy, then the check on the version-gated policy gets no answer.
+        t3_bin = create_mock_t3(self.root / "t3", version="0.1.11", show_state="loaded", gated_check_exit=124)
+        report = self._apply_report(t3_bin)
+        acts = "\n".join(report["appliedActions"])
+        self.assertFalse(self.policy_path.exists())
+        self.assertIn("rejected the full 'standard' policy (exit 1)", acts)
+        self.assertIn("could not run on the version-gated policy: timed out", acts)
+        self.assertEqual(self._check(report, "apply.policy")["status"], "INCOMPLETE")
+
+    def test_apply_no_t3_is_incomplete(self) -> None:
+        report = self._apply_report(self.root / "does-not-exist")
+        acts = "\n".join(report["appliedActions"])
+        self.assertFalse(self.policy_path.exists())
+        self.assertIn("t3 binary not found", acts)
+        self.assertEqual(self._check(report, "apply.policy")["status"], "INCOMPLETE")
+
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root ignores directory permissions")
+    def test_apply_write_failure_is_reported(self) -> None:
+        t3_bin = create_mock_t3(self.root / "t3", show_state="loaded")
+        locked_dir = self.root / "ro"
+        locked_dir.mkdir()
+        locked_dir.chmod(0o555)
+        try:
+            res = self._run("apply", "--policy-path", str(locked_dir / "policy.json"), "--t3-bin", str(t3_bin), "--json")
+            report = json.loads(res.stdout)
+        finally:
+            locked_dir.chmod(0o755)
+        acts = "\n".join(report["appliedActions"])
+        self.assertNotIn("[policy] wrote", acts)
+        self.assertIn("could not write", acts)
+        self.assertEqual(self._check(report, "apply.policy")["status"], "FAIL")
 
     def test_policy_check_that_cannot_run_is_incomplete_not_rejected(self) -> None:
         good = create_mock_t3(self.root / "t3good", version="0.1.11", show_state="loaded")
