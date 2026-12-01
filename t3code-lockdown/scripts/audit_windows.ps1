@@ -39,6 +39,90 @@ function ConvertTo-Hashtable {
   return $InputObject
 }
 
+function ConvertTo-VersionKey {
+  # '0.1.13' / 'v0.1.14-nightly.X' -> [version]0.1.14 ; pre-release suffixes are ignored on purpose.
+  param([string]$Version)
+  if ([string]::IsNullOrWhiteSpace($Version)) { return $null }
+  if ($Version.Trim() -match '^v?(\d+)\.(\d+)\.(\d+)') { return New-Object System.Version ([int]$Matches[1]), ([int]$Matches[2]), ([int]$Matches[3]) }
+  return $null
+}
+
+function Test-VersionHas {
+  # True when t3 $Version is known and at least the version that introduced an item.
+  param([string]$Introduced, [string]$Version)
+  $have = ConvertTo-VersionKey $Version
+  $need = ConvertTo-VersionKey $Introduced
+  if ($null -eq $have -or $null -eq $need) { return $false }
+  return ($have -ge $need)
+}
+
+function Get-BaselineForVersion {
+  <#
+  Copy of the baseline narrowed to what t3 $Version supports (see `introducedIn` in baseline.json).
+  -ForPolicy: drop policy keys an older or unknown version cannot parse (T3 Code refuses to start on them).
+  Otherwise: drop CLI/ADMX surfaces an older version does not have; an unknown version keeps everything.
+  #>
+  param($BaselineObj, [string]$Version, [switch]$ForPolicy)
+  $b = ConvertTo-Hashtable $BaselineObj
+  $gated = if ($b.Contains('introducedIn') -and $b['introducedIn']) { $b['introducedIn'] } else { [ordered]@{} }
+  if ($ForPolicy) {
+    foreach ($profName in @($b['profiles'].Keys)) {
+      $prof = $b['profiles'][$profName]
+      foreach ($pair in @(@('policyLimits', 'limits'), @('policySettings', 'settings'))) {
+        if (-not $gated.Contains($pair[0]) -or -not $prof.Contains($pair[1]) -or $null -eq $prof[$pair[1]]) { continue }
+        foreach ($k in @($gated[$pair[0]].Keys)) {
+          if (-not (Test-VersionHas -Introduced $gated[$pair[0]][$k] -Version $Version) -and $prof[$pair[1]].Contains($k)) { $prof[$pair[1]].Remove($k) }
+        }
+      }
+    }
+    # requiredUserSettingValues are never narrowed: a value stored in settings.json means the
+    # installed version has that setting, so it is always checked.
+    return $b
+  }
+  if ($null -eq (ConvertTo-VersionKey $Version)) { return $b }
+  if ($gated.Contains('admxPolicies')) {
+    foreach ($k in @($gated['admxPolicies'].Keys)) {
+      if (-not (Test-VersionHas -Introduced $gated['admxPolicies'][$k] -Version $Version) -and $b['admxPolicies'].Contains($k)) { $b['admxPolicies'].Remove($k) }
+    }
+  }
+  foreach ($field in @('cliSubcommands', 'policySubcommands')) {
+    if (-not $gated.Contains($field)) { continue }
+    $drop = @($gated[$field].Keys | Where-Object { -not (Test-VersionHas -Introduced $gated[$field][$_] -Version $Version) })
+    if ($drop.Count -gt 0) { $b[$field] = @($b[$field] | Where-Object { $drop -notcontains $_ }) }
+  }
+  return $b
+}
+
+function Get-OmittedPolicyKeys {
+  param($BaselineObj, [string]$ProfileKey, [string]$Version)
+  $full = (ConvertTo-Hashtable $BaselineObj)['profiles'][$ProfileKey]
+  $narrow = (Get-BaselineForVersion -BaselineObj $BaselineObj -Version $Version -ForPolicy)['profiles'][$ProfileKey]
+  $out = New-Object System.Collections.Generic.List[string]
+  foreach ($sec in @('limits', 'settings')) {
+    if (-not $full.Contains($sec) -or $null -eq $full[$sec]) { continue }
+    foreach ($k in $full[$sec].Keys) { if (-not $narrow[$sec].Contains($k)) { $out.Add("$sec.$k") } }
+  }
+  return ,$out.ToArray()
+}
+
+function Get-DottedValue {
+  param($Tree, [string]$Path)
+  $cur = $Tree
+  foreach ($seg in $Path.Split('.')) {
+    if (-not ($cur -is [System.Collections.IDictionary]) -or -not $cur.Contains($seg)) { return $null }
+    $cur = $cur[$seg]
+  }
+  return $cur
+}
+
+function Get-T3Version {
+  param([string]$ExePath)
+  if ([string]::IsNullOrWhiteSpace($ExePath)) { return $null }
+  $res = Invoke-NativeCapture -Exe $ExePath -Arguments @('--version')
+  if ($res.exitCode -ne 0) { return $null }
+  return Parse-VersionString $res.output.Trim()
+}
+
 function New-PolicyJson {
   param($BaselineObj, $ProfileSpecObj, [string]$OrgName)
   $obj = [ordered]@{
@@ -57,6 +141,7 @@ function Compare-DeepSubset {
   $mismatches = New-Object System.Collections.Generic.List[string]
   if ($Expected -is [System.Collections.IDictionary]) {
     $actDict = ConvertTo-Hashtable $Actual
+    if ($null -eq $actDict) { $actDict = [ordered]@{} }  # report each missing key by name
     if (-not ($actDict -is [System.Collections.IDictionary])) {
       $mismatches.Add("$($Prefix): expected object")
       return ,$mismatches.ToArray()
@@ -92,6 +177,103 @@ function Invoke-NativeCapture {
   } finally {
     $ErrorActionPreference = $prev
   }
+}
+
+$script:PolicyCheckTimeoutSec = 60
+
+function Invoke-PolicyCheck {
+  # Run 't3 policy check FILE' with a timeout. Returns exitCode (124 on timeout, 126 when t3
+  # cannot start, 127 when it is not found, $null when no exit code came back) and output.
+  param([Parameter(Mandatory = $true)][string]$Exe, [Parameter(Mandatory = $true)][string]$File, [int]$TimeoutSec = $script:PolicyCheckTimeoutSec)
+  $quote = { param([string]$a) '"' + ($a -replace '"', '\"') + '"' }
+  $argLine = (@('policy', 'check', $File) | ForEach-Object { & $quote $_ }) -join ' '
+  $psi = New-Object System.Diagnostics.ProcessStartInfo
+  $ext = [IO.Path]::GetExtension($Exe).ToLowerInvariant()
+  if ($ext -eq '.cmd' -or $ext -eq '.bat') {
+    # Batch files run through cmd.exe; /s keeps the outer quotes so paths with spaces work.
+    $psi.FileName = if ($env:ComSpec) { $env:ComSpec } else { 'cmd.exe' }
+    $psi.Arguments = '/d /s /c "' + (& $quote $Exe) + ' ' + $argLine + '"'
+  } else {
+    $psi.FileName = $Exe
+    $psi.Arguments = $argLine
+  }
+  $psi.UseShellExecute = $false
+  $psi.RedirectStandardOutput = $true
+  $psi.RedirectStandardError = $true
+  $psi.CreateNoWindow = $true
+  try {
+    $proc = [System.Diagnostics.Process]::Start($psi)
+  } catch {
+    $inner = $_.Exception
+    while ($inner.InnerException) { $inner = $inner.InnerException }
+    $native = if ($inner -is [System.ComponentModel.Win32Exception]) { $inner.NativeErrorCode } else { -1 }
+    # ERROR_FILE_NOT_FOUND (2) / ERROR_PATH_NOT_FOUND (3) -> not found; anything else -> could not start.
+    $code = if ($native -eq 2 -or $native -eq 3 -or -not (Test-Path -LiteralPath $Exe)) { 127 } else { 126 }
+    return [ordered]@{ exitCode = $code; output = $inner.Message }
+  }
+  $outTask = $proc.StandardOutput.ReadToEndAsync()
+  $errTask = $proc.StandardError.ReadToEndAsync()
+  if (-not $proc.WaitForExit($TimeoutSec * 1000)) {
+    try {
+      if ($env:OS -eq 'Windows_NT') { & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null } else { $proc.Kill() }
+    } catch { }
+    return [ordered]@{ exitCode = 124; output = "timed out after ${TimeoutSec}s" }
+  }
+  $proc.WaitForExit()
+  $code = $null
+  try { $code = $proc.ExitCode } catch { $code = $null }
+  return [ordered]@{ exitCode = $code; output = ($outTask.Result + $errTask.Result) }
+}
+
+function Get-PolicyCheckResult {
+  # Same three states as classify_policy_check in audit_lib.py: accepted, rejected, not_run.
+  param($ExitCode, [int]$TimeoutSec = $script:PolicyCheckTimeoutSec)
+  if ($null -eq $ExitCode) { return [ordered]@{ state = 'not_run'; reason = 't3 returned no exit code' } }
+  $c = [int]$ExitCode
+  if ($c -eq 0) { return [ordered]@{ state = 'accepted'; reason = 'exit 0' } }
+  if ($c -eq 124) { return [ordered]@{ state = 'not_run'; reason = "timed out after ${TimeoutSec}s (exit 124)" } }
+  if ($c -eq 126) { return [ordered]@{ state = 'not_run'; reason = 't3 is not executable (exit 126)' } }
+  if ($c -eq 127) { return [ordered]@{ state = 'not_run'; reason = 't3 was not found or could not start (exit 127)' } }
+  return [ordered]@{ state = 'rejected'; reason = "exit $c" }
+}
+
+function Get-PolicyCheckHint {
+  param([string]$Reason)
+  if ($Reason -like '*timed out*') { return "Check that 't3 --version' answers quickly, then re-run." }
+  if ($Reason -like '*not executable*') { return 'Check that the t3 binary can run (permissions, antivirus block) or pass -T3Bin PATH to a working t3, then re-run.' }
+  if ($Reason -like '*not found*') { return "Check that the t3 binary exists and starts ('t3 --version'), or pass -T3Bin PATH, then re-run." }
+  return "Re-run; if it happens again, check that 't3 --version' works or pass -T3Bin PATH."
+}
+
+function Get-FirstLine {
+  param([string]$Text)
+  $line = @(([string]$Text) -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+  if ($line.Count -eq 0) { return 'no output' }
+  # Without t3's log prefix ("[10:07:47.534] ERROR (#2): ").
+  $l = ($line[0].Trim() -replace '^\[[0-9:.]+\]\s+', '') -replace '^[A-Z]+ \(#[0-9]+\):\s+', ''
+  if ($l.Length -gt 200) { $l = $l.Substring(0, 200) }
+  return $l
+}
+
+function Test-SamePolicyPath {
+  # Whether two policy paths name the same file. On Windows paths are case-insensitive and
+  # '/' and '\' are the same separator, so C:\ProgramData\T3Code\policy.json and
+  # c:/programdata/t3code/POLICY.json match. Paths in another OS's format (WSL /mnt/c/... vs C:\...)
+  # are not translated.
+  param([Parameter(Mandatory = $true)][string]$A, [Parameter(Mandatory = $true)][string]$B)
+  $onWindows = ($PSVersionTable.PSEdition -eq 'Desktop') -or ($IsWindows -eq $true)
+  $norm = {
+    param([string]$p)
+    $full = [IO.Path]::GetFullPath($p)
+    if ($onWindows) { $full = $full.Replace('/', '\') }
+    $root = [IO.Path]::GetPathRoot($full)
+    if ($full.Length -gt $root.Length) { $full = $full.TrimEnd('\', '/') }
+    return $full
+  }
+  $na = & $norm $A
+  $nb = & $norm $B
+  $cmp = if ($onWindows) { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+  return [string]::Equals($na, $nb, $cmp)
 }
 
 function Find-T3Binary {
@@ -197,6 +379,8 @@ function Get-T3Snapshot {
 function Compute-Drift {
   param($BaselineObj, $Snap, [string]$RunningVersion)
   $audited = @($BaselineObj.auditedVersions)
+  # Compare against the surfaces this installed version is expected to have (see `introducedIn`).
+  $BaselineObj = Get-BaselineForVersion -BaselineObj $BaselineObj -Version $Snap.version
   $verDrift = New-Object System.Collections.Generic.List[string]
   if ($Snap.version -and ($audited -notcontains $Snap.version)) { $verDrift.Add("installed=$($Snap.version)") }
   if ($RunningVersion -and ($audited -notcontains $RunningVersion)) { $verDrift.Add("running=$RunningVersion") }

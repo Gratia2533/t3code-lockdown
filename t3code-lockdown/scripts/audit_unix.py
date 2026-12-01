@@ -12,6 +12,7 @@ import os
 import re
 import stat
 import sys
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -20,19 +21,26 @@ if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
 from audit_lib import (  # noqa: E402
+    POLICY_CHECK_TIMEOUT,
     active_test_overrides,
+    baseline_for_version,
     build_policy_document,
     capture_snapshot,
+    classify_policy_check,
     compute_drift,
     deep_subset_check,
     discover_t3_binary,
+    get_dotted,
     inspect_forbidden_processes,
     inspect_server_sockets,
     is_test_mode,
     is_wsl,
     load_baseline,
+    omitted_policy_keys,
     parse_env_assignments,
+    parse_version,
     pid_is_alive,
+    policy_check_hint,
     read_proc_env_selected,
     run_cmd,
     test_env,
@@ -49,6 +57,7 @@ VERDICT_PRIORITY = {
 MANUAL_CHECKS = [
     "iOS app: Settings -> About T3 Code -> Diagnostics -> disable Send crash reports & Send connection traces.",
     "Host app: Settings -> Sharing & access -> confirm Publish agent activity is OFF.",
+    "Host app (T3 Code 0.1.12+): Settings -> Labs -> Agent feedback must read Off (the policy locks it; confirm by hand when no policy is applied here or verify is not VERIFIED).",
     "Browser: avoid app.t3.codes hosted web client (use local desktop or Tailscale directly).",
 ]
 
@@ -171,6 +180,7 @@ def _audit_static(
         else:
             _add_check(checks, "conflict.wsl_windows_policy", "static", "PASS", f"WSL check: no Windows policy file at {win_policy}.")
 
+    policy_locked_settings: dict[str, Any] = {}
     if args.no_policy:
         _add_check(checks, "policy.file", "static", "INFO", "Policy file check skipped (--no-policy).")
     elif not args.policy_path:
@@ -193,6 +203,12 @@ def _audit_static(
             _add_check(checks, "policy.file", "static", "FAIL", f"Policy file is not valid JSON: {exc}")
         else:
             spec = baseline["profiles"][profile]
+            if isinstance(policy_doc.get("settings"), dict):
+                policy_locked_settings = {
+                    k: v.get("value")
+                    for k, v in policy_doc["settings"].items()
+                    if isinstance(v, dict) and v.get("locked") is True
+                }
             mismatches_p: list[str] = []
             if policy_doc.get("schemaVersion") != baseline["policySchemaVersion"]:
                 mismatches_p.append(f"schemaVersion: expected {baseline['policySchemaVersion']}, got {policy_doc.get('schemaVersion')}")
@@ -215,10 +231,23 @@ def _audit_static(
         except Exception as exc:
             _add_check(checks, "settings.user_file", "static", "INCOMPLETE", f"Unable to parse {settings_path}: {exc}")
         else:
+            bad_values: dict[str, Any] = {}
+            locked_values: dict[str, Any] = {}
+            for path, want in (baseline.get("requiredUserSettingValues") or {}).items():
+                have = get_dotted(user_settings, path)
+                if have is None or have == want:
+                    continue
+                if policy_locked_settings.get(path) == want:
+                    locked_values[path] = have
+                else:
+                    bad_values[path] = have
+            if locked_values:
+                _add_check(checks, "settings.user_values_locked", "static", "INFO", f"settings.json stores {', '.join(f'{k}={v!r}' for k, v in locked_values.items())}, but the policy locks it to the safe value.", {"stored": locked_values})
             bad_always = [k for k in baseline["forbiddenUserSettings"]["always"] if user_settings.get(k) is True]
             bad_strict = [k for k in baseline["forbiddenUserSettings"]["strictOnly"] if user_settings.get(k) is True]
-            if bad_always:
-                _add_check(checks, "settings.user_file", "static", "FAIL", f"Privacy-sensitive setting enabled in {settings_path}: {', '.join(bad_always)}", {"enabled": bad_always})
+            if bad_always or bad_values:
+                enabled = bad_always + [f"{k}={v!r}" for k, v in bad_values.items()]
+                _add_check(checks, "settings.user_file", "static", "FAIL", f"Privacy-sensitive setting enabled in {settings_path}: {', '.join(enabled)}", {"enabled": bad_always, "unsafeValues": bad_values})
             elif profile == "strict" and bad_strict:
                 _add_check(checks, "settings.user_file", "static", "FAIL", f"Strict-profile forbidden setting enabled in {settings_path}: {', '.join(bad_strict)}", {"enabled": bad_strict})
             else:
@@ -253,10 +282,14 @@ def _audit_runtime(
         _add_check(checks, "cli.discovery", "runtime", "PASS", f"Found t3 CLI: {t3_bin}")
 
         if not args.no_policy and args.policy_path and os.path.isfile(args.policy_path):
-            code, out, err = run_cmd([t3_bin, "policy", "check", args.policy_path])
+            code, out, err = run_cmd([t3_bin, "policy", "check", args.policy_path], timeout=POLICY_CHECK_TIMEOUT)
             combined = (out + "\n" + err).strip()
-            if code != 0:
-                _add_check(checks, "policy.cli_check", "runtime", "FAIL", f"t3 policy check failed for {args.policy_path}", {"output": combined[:500]})
+            state, reason = classify_policy_check(code)
+            if state == "not_run":
+                # No answer from t3: unknown, not a rejection.
+                _add_check(checks, "policy.cli_check", "runtime", "INCOMPLETE", f"'t3 policy check' could not run on {args.policy_path}: {reason}. {policy_check_hint(reason)}", {"output": combined[:500], "policyCheckRan": False, "exitCode": code})
+            elif state == "rejected":
+                _add_check(checks, "policy.cli_check", "runtime", "FAIL", f"t3 rejected the installed policy {args.policy_path} ('t3 policy check' {reason}); T3 Code will refuse to start with it. Re-run apply.", {"output": combined[:500], "exitCode": code})
             else:
                 m_fp = re.search(r"fingerprint\s+([0-9A-Za-z_-]+)", combined)
                 installed_fp = m_fp.group(1) if m_fp else None
@@ -327,6 +360,9 @@ def _audit_runtime(
                         _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) has no managedPolicy loaded (restart required).")
                     elif installed_fp and mp_fp != installed_fp:
                         _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) loaded stale policy fingerprint {mp_fp} != installed {installed_fp}.")
+                    elif mp_src and args.policy_path and not _same_policy_path(str(mp_src), args.policy_path):
+                        # The fingerprint covers policy content only; also require the same file.
+                        _add_check(checks, "runtime.server_json", "runtime", "PENDING_RESTART", f"Running server (pid {rt_pid}) loaded a policy from {mp_src}, not {args.policy_path} (restart T3 Code so it reads the expected file).")
                     else:
                         _add_check(checks, "runtime.server_json", "runtime", "PASS", f"Running server (pid {rt_pid}, v{running_version or '?'}) loaded policy {mp_src} (fingerprint {mp_fp}).")
                 else:
@@ -405,6 +441,77 @@ def _audit_drift(
     return drift
 
 
+# How the policy step of `apply` ended (set by lockdown.sh) -> verify status.
+# A step that could not get an answer is INCOMPLETE; one that t3 or the OS refused is FAIL.
+APPLY_POLICY_STATUS = {
+    "not_run": "INCOMPLETE",
+    "no_t3": "INCOMPLETE",
+    "rejected": "FAIL",
+    "sudo": "FAIL",
+    "write_failed": "FAIL",
+}
+
+
+def _report_apply_policy(checks: list[dict[str, Any]], args: argparse.Namespace) -> None:
+    status = APPLY_POLICY_STATUS.get(getattr(args, "apply_policy_status", "") or "")
+    if status is None:
+        return
+    reason = getattr(args, "apply_policy_reason", "") or "see appliedActions"
+    where = f"{args.policy_path} was not changed" if args.policy_path else "nothing was written"
+    _add_check(
+        checks,
+        "apply.policy",
+        "static",
+        status,
+        f"apply did not write the policy ({where}): {reason}",
+        {"applyPolicyStatus": args.apply_policy_status},
+    )
+
+
+def _check_full_profile(t3_bin: str, baseline: dict[str, Any], profile: str) -> tuple[str, str]:
+    """Run `t3 policy check` on the full profile (every version-gated key).
+
+    Returns (state, reason) from classify_policy_check: "accepted", "rejected" or "not_run".
+    """
+    doc = build_policy_document(baseline, profile, "Local", all_keys=True)
+    fd, tmp = tempfile.mkstemp(prefix="t3-lockdown-full-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(doc, fh)
+        code, _, _ = run_cmd([t3_bin, "policy", "check", tmp], timeout=POLICY_CHECK_TIMEOUT)
+    finally:
+        os.unlink(tmp)
+    return classify_policy_check(code)
+
+
+def _same_policy_path(a: str, b: str) -> bool:
+    """Whether two policy paths name the same file (symlinks and case-insensitive filesystems included)."""
+    try:
+        if os.path.exists(a) and os.path.exists(b):
+            return os.path.samefile(a, b)
+    except OSError:
+        pass
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _confirm_locked_user_values(checks: list[dict[str, Any]]) -> None:
+    """An unsafe value in settings.json is only overridden once the running server loaded the policy.
+
+    The static check sees the policy file on disk; here it is tied to the runtime evidence that the
+    server loaded that same file (`t3 policy show` and server-runtime.json fingerprints). Without
+    that evidence the stored value may still be in effect, so the check is not left at INFO.
+    """
+    item = next((c for c in checks if c["id"] == "settings.user_values_locked"), None)
+    if item is None:
+        return
+    runtime = {c["id"]: c["status"] for c in checks if c["id"] in ("runtime.policy_show", "runtime.server_json")}
+    if runtime.get("runtime.policy_show") == "PASS" and runtime.get("runtime.server_json") == "PASS":
+        item["message"] += " The running server loaded that policy (fingerprint confirmed)."
+        return
+    item["status"] = "PENDING_RESTART"
+    item["message"] += " Not yet confirmed that the running server loaded this policy, so the stored value may still be in effect; restart T3 Code and re-run verify."
+
+
 def run_verify(args: argparse.Namespace) -> dict[str, Any]:
     baseline = load_baseline(args.baseline)
     if args.profile not in baseline["profiles"]:
@@ -434,10 +541,74 @@ def run_verify(args: argparse.Namespace) -> dict[str, Any]:
             {"ignoredOverrides": overrides},
         )
 
-    static_env_ok = _audit_static(checks, baseline, args, userdata_dir)
+    # Which version-gated keys to expect is decided the same way apply decides what to write:
+    # ask t3 itself (`t3 policy check` on the full profile) and only fall back to the
+    # `introducedIn` table when t3 rejects the full profile.
+    early_bin = discover_t3_binary(args.t3_bin, t3_home, args.os_name)
+    early_version = None
+    full_accepted: bool | None = None
+    full_reason = ""
+    if early_bin:
+        code, out, err = run_cmd([early_bin, "--version"])
+        early_version = parse_version((out or err).strip()) if code == 0 else None
+        if not args.no_policy:
+            full_state, full_reason = _check_full_profile(early_bin, baseline, args.profile)
+            full_accepted = {"accepted": True, "rejected": False}.get(full_state)
+    table_omits = omitted_policy_keys(baseline, args.profile, early_version)
+    if full_accepted is None and early_bin and not args.no_policy:
+        # The check itself failed. That is not a rejection, so the version table is not consulted:
+        # the version-gated locks are reported as unverified (INCOMPLETE), neither passed nor failed.
+        policy_baseline = baseline_for_version(baseline, None, for_policy=True)
+        _add_check(
+            checks,
+            "policy.version_gated",
+            "static",
+            "INCOMPLETE",
+            f"'t3 policy check' could not run on the full '{args.profile}' profile: {full_reason}. It is unknown which version-gated locks this t3 supports; these were not verified: {', '.join(omitted_policy_keys(baseline, args.profile, None))}. {policy_check_hint(full_reason)}",
+            {"unverified": omitted_policy_keys(baseline, args.profile, None), "t3Version": early_version, "t3AcceptsFullProfile": None, "policyCheckRan": False, "reason": full_reason},
+        )
+    elif full_accepted:
+        policy_baseline = baseline
+        if table_omits:
+            _add_check(
+                checks,
+                "policy.version_gated",
+                "static",
+                "INFO",
+                f"t3 {early_version or '(version unknown)'} accepts the full '{args.profile}' profile, so every lock is expected (the introducedIn table would have left out {', '.join(table_omits)}).",
+                {"t3AcceptsFullProfile": True, "t3Version": early_version, "tableWouldOmit": table_omits},
+            )
+    else:
+        policy_baseline = baseline_for_version(baseline, early_version, for_policy=True)
+        if table_omits and not args.no_policy:
+            if early_version is None:
+                # Never relax silently: without a readable version these locks cannot be required or ruled out.
+                _add_check(
+                    checks,
+                    "policy.version_gated",
+                    "static",
+                    "INCOMPLETE",
+                    f"Could not confirm which version-gated '{args.profile}' locks this t3 supports ({', '.join(table_omits)}): "
+                    + ("t3 binary not found." if not early_bin else f"t3 rejected the full profile ({full_reason}) and its version could not be read.")
+                    + " Pass --t3-bin pointing to a working t3 and re-run verify.",
+                    {"unverified": table_omits, "t3Version": None, "t3AcceptsFullProfile": full_accepted},
+                )
+            else:
+                _add_check(
+                    checks,
+                    "policy.version_gated",
+                    "static",
+                    "INFO",
+                    f"t3 {early_version} rejected the full '{args.profile}' profile ('t3 policy check' {full_reason}); expecting it without {', '.join(table_omits)} (introducedIn).",
+                    {"omitted": table_omits, "t3Version": early_version, "t3AcceptsFullProfile": False},
+                )
+
+    _report_apply_policy(checks, args)
+    static_env_ok = _audit_static(checks, policy_baseline, args, userdata_dir)
     t3_bin, running_pid, runtime_pid_alive, running_version = _audit_runtime(
         checks, baseline, args, t3_home, userdata_dir, static_env_ok
     )
+    _confirm_locked_user_values(checks)
 
     forbidden_hits, ps_err = inspect_forbidden_processes(baseline.get("forbiddenProcesses", ["cloudflared"]))
     if ps_err is not None or forbidden_hits is None:
@@ -491,7 +662,7 @@ def build_next_steps(verdict: str) -> list[str]:
     if verdict == "VERIFIED":
         return [
             "All automated lockdown, runtime, and drift checks passed.",
-            "Confirm the manual-only items (iOS Diagnostics, Publish agent activity, avoid app.t3.codes).",
+            "Confirm the manual-only items (iOS Diagnostics, Publish agent activity, Agent feedback, avoid app.t3.codes).",
         ]
     steps = {
         "FAIL": "Fix all [FAIL] items above before claiming lockdown is active, then re-run verify.",
@@ -556,6 +727,8 @@ def main(argv: list[str] | None = None) -> int:
     p_gen.add_argument("--baseline", required=True)
     p_gen.add_argument("--profile", default="standard")
     p_gen.add_argument("--org", default="Local")
+    p_gen.add_argument("--t3-version", default="")
+    p_gen.add_argument("--all-keys", action="store_true", help="keep every policy key, including version-gated ones")
 
     p_env = sub.add_parser("check-env-file")
     p_env.add_argument("--baseline", required=True)
@@ -579,12 +752,14 @@ def main(argv: list[str] | None = None) -> int:
     p_ver.add_argument("--t3-bin", default="")
     p_ver.add_argument("--t3-home", default="")
     p_ver.add_argument("--actions-file", default="")
+    p_ver.add_argument("--apply-policy-status", default="", help=argparse.SUPPRESS)
+    p_ver.add_argument("--apply-policy-reason", default="", help=argparse.SUPPRESS)
     p_ver.add_argument("--json", action="store_true", dest="as_json")
 
     args = parser.parse_args(argv)
 
     if args.cmd == "generate-policy":
-        doc = build_policy_document(load_baseline(args.baseline), args.profile, args.org)
+        doc = build_policy_document(load_baseline(args.baseline), args.profile, args.org, args.t3_version or None, all_keys=args.all_keys)
         print(json.dumps(doc, indent=2, ensure_ascii=False))
         return 0
 

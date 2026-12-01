@@ -30,6 +30,7 @@ TEST_ONLY_ENV_VARS = (
     "T3CODE_PS_OUTPUT_FILE",
     "T3CODE_SKIP_LAUNCHCTL",
     "T3CODE_NO_SUDO",
+    "T3CODE_SUDO_BIN",
 )
 
 
@@ -53,7 +54,85 @@ def load_baseline(path: str) -> dict[str, Any]:
         return json.load(fh)
 
 
-def build_policy_document(baseline: dict[str, Any], profile: str, org: str) -> dict[str, Any]:
+def version_key(version: str | None) -> tuple[int, int, int] | None:
+    """Return (major, minor, patch) for '0.1.13' / 'v0.1.14-nightly.X'; None when unparseable.
+
+    Pre-release suffixes are ignored on purpose: a 0.1.14 nightly already ships everything 0.1.12 added.
+    """
+    if not version:
+        return None
+    m = re.match(r"^v?(\d+)\.(\d+)\.(\d+)", version.strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+
+
+def version_has(introduced: str, version: str | None) -> bool:
+    """True when a t3 `version` is known and is at least the version that `introduced` an item."""
+    have = version_key(version)
+    need = version_key(introduced)
+    if have is None or need is None:
+        return False
+    return have >= need
+
+
+def baseline_for_version(baseline: dict[str, Any], version: str | None, *, for_policy: bool) -> dict[str, Any]:
+    """Return a copy of the baseline narrowed to what t3 `version` supports (see `introducedIn`).
+
+    - for_policy=True: policy keys an older or unknown version cannot parse are dropped from every
+      profile, because T3 Code refuses to start on unknown policy keys.
+    - for_policy=False: CLI/ADMX surfaces an older version does not have are dropped so drift
+      detection does not report them as removed. An unknown version keeps the full baseline.
+    """
+    narrowed = copy.deepcopy(baseline)
+    gated = baseline.get("introducedIn") or {}
+    if for_policy:
+        for prof in narrowed.get("profiles", {}).values():
+            for key, since in (gated.get("policyLimits") or {}).items():
+                if not version_has(since, version):
+                    prof.get("limits", {}).pop(key, None)
+            for key, since in (gated.get("policySettings") or {}).items():
+                if not version_has(since, version):
+                    prof.get("settings", {}).pop(key, None)
+        # requiredUserSettingValues are never narrowed: a value stored in settings.json means the
+        # installed version has that setting, so it is always checked.
+        return narrowed
+    if version_key(version) is None:
+        return narrowed
+    for pol, since in (gated.get("admxPolicies") or {}).items():
+        if not version_has(since, version):
+            narrowed.get("admxPolicies", {}).pop(pol, None)
+    for field in ("cliSubcommands", "policySubcommands"):
+        drop = {name for name, since in (gated.get(field) or {}).items() if not version_has(since, version)}
+        if drop:
+            narrowed[field] = [name for name in narrowed.get(field, []) if name not in drop]
+    return narrowed
+
+
+def omitted_policy_keys(baseline: dict[str, Any], profile: str, version: str | None) -> list[str]:
+    """Policy keys of `profile` left out for `version` (for transparent reporting)."""
+    full = baseline["profiles"][profile]
+    narrowed = baseline_for_version(baseline, version, for_policy=True)["profiles"][profile]
+    out = [f"limits.{k}" for k in full.get("limits", {}) if k not in narrowed.get("limits", {})]
+    out += [f"settings.{k}" for k in full.get("settings", {}) if k not in narrowed.get("settings", {})]
+    return out
+
+
+def get_dotted(tree: Any, path: str) -> Any:
+    cur = tree
+    for seg in path.split("."):
+        if not isinstance(cur, dict) or seg not in cur:
+            return None
+        cur = cur[seg]
+    return cur
+
+
+def build_policy_document(
+    baseline: dict[str, Any], profile: str, org: str, t3_version: str | None = None, all_keys: bool = False
+) -> dict[str, Any]:
+    """Policy for `profile`. all_keys=True keeps every key; otherwise keys `t3_version` lacks are left out."""
+    if not all_keys:
+        baseline = baseline_for_version(baseline, t3_version, for_policy=True)
     profiles = baseline["profiles"]
     if profile not in profiles:
         raise ValueError(f"unknown profile: {profile}")
@@ -183,8 +262,51 @@ def run_cmd(cmd: list[str], timeout: int = 15) -> tuple[int, str, str]:
         return proc.returncode, proc.stdout, proc.stderr
     except FileNotFoundError:
         return 127, "", f"command not found: {cmd[0]}"
+    except PermissionError:
+        return 126, "", f"command not executable: {cmd[0]}"
+    except OSError as exc:
+        return 126, "", f"command could not start: {cmd[0]}: {exc}"
     except subprocess.TimeoutExpired:
         return 124, "", f"command timed out after {timeout}s"
+
+
+POLICY_CHECK_TIMEOUT = 60
+
+
+def classify_policy_check(code: int | None, timeout: int = POLICY_CHECK_TIMEOUT) -> tuple[str, str]:
+    """Sort a `t3 policy check` exit code into ("accepted" | "rejected" | "not_run", reason).
+
+    "not_run" means t3 never answered, which says nothing about the policy: 124 timed out,
+    126 not executable, 127 not found, a signal (negative code, or 128+N from a shell), or no
+    exit code at all. Every other non-zero code is t3 refusing the policy. lockdown.sh and
+    lockdown.ps1 use the same rules.
+    """
+    if code is None:
+        return "not_run", "t3 returned no exit code"
+    if code == 0:
+        return "accepted", "exit 0"
+    if code == 124:
+        return "not_run", f"timed out after {timeout}s (exit 124)"
+    if code == 126:
+        return "not_run", "t3 is not executable (exit 126)"
+    if code == 127:
+        return "not_run", "t3 was not found or could not start (exit 127)"
+    if code < 0:
+        return "not_run", f"t3 was killed by signal {-code}"
+    if 128 < code <= 192:
+        return "not_run", f"t3 was killed by signal {code - 128} (exit {code})"
+    return "rejected", f"exit {code}"
+
+
+def policy_check_hint(reason: str, bin_flag: str = "--t3-bin") -> str:
+    """What to do next after a `t3 policy check` that could not run."""
+    if "timed out" in reason:
+        return "Check that 't3 --version' answers quickly, then re-run."
+    if "not executable" in reason:
+        return f"Fix the t3 binary's permissions or pass {bin_flag} PATH to a working t3, then re-run."
+    if "not found" in reason:
+        return f"Check that the t3 binary exists and starts ('t3 --version'), or pass {bin_flag} PATH, then re-run."
+    return f"Re-run; if it happens again, check that 't3 --version' works or pass {bin_flag} PATH."
 
 
 def discover_t3_binary(explicit: str | None, t3_home: str, os_name: str) -> str | None:
@@ -290,6 +412,8 @@ def capture_snapshot(t3_bin: str) -> dict[str, Any]:
 def deep_subset_check(actual: Any, expected: Any, prefix: str = "") -> list[str]:
     mismatches: list[str] = []
     if isinstance(expected, dict):
+        if actual is None:
+            actual = {}  # report each missing key by name
         if not isinstance(actual, dict):
             return [f"{prefix or 'root'}: expected object, got {type(actual).__name__}"]
         for k, v in expected.items():
@@ -475,6 +599,8 @@ def inspect_server_sockets(pid: int) -> dict[str, Any]:
 def compute_drift(baseline: dict[str, Any], snap: dict[str, Any], running_ver: str | None) -> dict[str, Any]:
     audited_versions = list(baseline.get("auditedVersions", []))
     installed_ver = snap.get("version")
+    # Compare against the surfaces this installed version is expected to have (see `introducedIn`).
+    baseline = baseline_for_version(baseline, installed_ver, for_policy=False)
 
     version_drift: list[str] = []
     if installed_ver and installed_ver not in audited_versions:
