@@ -33,14 +33,20 @@ def _vkey(version: str) -> tuple[int, ...]:
 
 
 def surfaces_for(version: str) -> tuple[dict[str, list[str]], list[str], list[str]]:
-    """ADMX policies and CLI subcommands a real t3 `version` ships, per baseline `introducedIn`."""
+    """ADMX policies and CLI subcommands a real t3 `version` ships, per baseline `introducedIn`/`removedIn`."""
     baseline = load_baseline()
     gated = baseline.get("introducedIn", {})
+    removed = baseline.get("removedIn", {})
 
     def has(since: str) -> bool:
         return _vkey(version) >= _vkey(since)
 
-    admx = {k: v for k, v in baseline["admxPolicies"].items() if has(gated.get("admxPolicies", {}).get(k, "0.0.0"))}
+    admx: dict[str, list[str]] = {}
+    for k, v in baseline["admxPolicies"].items():
+        if not has(gated.get("admxPolicies", {}).get(k, "0.0.0")):
+            continue
+        rem = removed.get("admxElements", {}).get(k, {})
+        admx[k] = [e for e in v if not (e in rem and has(rem[e]))]
     cli = [c for c in baseline["cliSubcommands"] if has(gated.get("cliSubcommands", {}).get(c, "0.0.0"))]
     pol = [c for c in baseline["policySubcommands"] if has(gated.get("policySubcommands", {}).get(c, "0.0.0"))]
     return admx, cli, pol
@@ -627,7 +633,7 @@ class LockdownUnixTests(unittest.TestCase):
             self.assertFalse(snap["diffAgainstBaseline"]["detected"], snap["diffAgainstBaseline"])
 
     def test_older_audited_version_gets_compatible_policy(self) -> None:
-        # 0.1.11 refuses agentFeedback.mode and limits.worktreeLayoutCommands, so they must be left out.
+        # 0.1.11 refuses agentFeedback.mode, worktreeLayoutCommands, and linkedEnvironments.
         for profile in ("standard", "strict"):
             policy_path = self.root / profile / "policy.json"
             t3_bin = create_mock_t3(self.root / f"t3-{profile}", version="0.1.11", show_state="loaded")
@@ -636,13 +642,25 @@ class LockdownUnixTests(unittest.TestCase):
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
             pol = json.loads(policy_path.read_text(encoding="utf-8"))
             self.assertNotIn("worktreeLayoutCommands", pol["limits"])
+            self.assertNotIn("linkedEnvironments", pol["limits"])
             self.assertNotIn("agentFeedback.mode", pol.get("settings", {}))
             report = json.loads(res.stdout)
             self.assertEqual(report["verdict"], "VERIFIED")
             gated = [c for c in report["checks"] if c["id"] == "policy.version_gated"]
             self.assertEqual(len(gated), 1)
             self.assertIn("settings.agentFeedback.mode", gated[0]["details"]["omitted"])
+            self.assertIn("limits.linkedEnvironments", gated[0]["details"]["omitted"])
             self.assertTrue(any("rejected the full" in a for a in report["appliedActions"]), report["appliedActions"])
+
+        # 0.1.13 supports agentFeedback.mode and worktreeLayoutCommands, but refuses linkedEnvironments.
+        policy_13 = self.root / "standard-0113" / "policy.json"
+        t3_13 = create_mock_t3(self.root / "t3-0113", version="0.1.13", show_state="loaded")
+        self._write_live_runtime(version="0.1.13", source=str(policy_13))
+        res13 = self._run("apply", "--profile", "standard", "--policy-path", str(policy_13), "--t3-bin", str(t3_13), "--json")
+        self.assertEqual(res13.returncode, 0, res13.stdout + res13.stderr)
+        pol13 = json.loads(policy_13.read_text(encoding="utf-8"))
+        self.assertNotIn("linkedEnvironments", pol13["limits"])
+        self.assertEqual(pol13["settings"]["agentFeedback.mode"], {"value": "off", "locked": True})
 
     def test_policy_written_for_old_version_fails_after_upgrade(self) -> None:
         # Policy applied under 0.1.11, then t3 upgraded to 0.1.13: the agent feedback lock is missing.

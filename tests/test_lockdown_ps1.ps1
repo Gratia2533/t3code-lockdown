@@ -155,20 +155,32 @@ exit /b 0
   foreach ($v in @('0.1.11', '', $null)) {
     $spec = (Get-BaselineForVersion -BaselineObj $baseObj -Version $v -ForPolicy)['profiles']['strict']
     Assert-True (-not $spec['limits'].Contains('worktreeLayoutCommands')) "worktreeLayoutCommands must be omitted for t3 '$v'"
+    Assert-True (-not $spec['limits'].Contains('linkedEnvironments')) "linkedEnvironments must be omitted for t3 '$v'"
     Assert-True (-not $spec['settings'].Contains('agentFeedback.mode')) "agentFeedback.mode must be omitted for t3 '$v'"
     Assert-True ($spec['settings'].Contains('enableProviderUpdateChecks')) "enableProviderUpdateChecks must stay for t3 '$v'"
   }
   foreach ($v in @('0.1.13', 'v0.1.14-nightly.20261130.5465')) {
     $spec = (Get-BaselineForVersion -BaselineObj $baseObj -Version $v -ForPolicy)['profiles']['strict']
     Assert-True ($spec['limits']['worktreeLayoutCommands'] -eq $false) "worktreeLayoutCommands must be locked for t3 '$v'"
+    Assert-True (-not $spec['limits'].Contains('linkedEnvironments')) "linkedEnvironments must be omitted for t3 '$v'"
     Assert-True ($spec['settings']['agentFeedback.mode']['value'] -eq 'off') "agentFeedback.mode must be locked off for t3 '$v'"
+  }
+  foreach ($v in @('0.1.15', '0.1.16')) {
+    $spec = (Get-BaselineForVersion -BaselineObj $baseObj -Version $v -ForPolicy)['profiles']['standard']
+    Assert-True ($spec['limits']['linkedEnvironments'] -eq $false) "linkedEnvironments must be locked for t3 '$v'"
   }
   $omit = Get-OmittedPolicyKeys -BaselineObj $baseObj -ProfileKey 'standard' -Version '0.1.11'
   Assert-True (@($omit) -contains 'settings.agentFeedback.mode') 'Expected settings.agentFeedback.mode in omitted keys for 0.1.11'
+  Assert-True (@($omit) -contains 'limits.linkedEnvironments') 'Expected limits.linkedEnvironments in omitted keys for 0.1.11'
   $old = Get-BaselineForVersion -BaselineObj $baseObj -Version '0.1.11'
   Assert-True (-not $old['admxPolicies'].Contains('WorktreeLayoutCommands')) 'WorktreeLayoutCommands must not be expected from 0.1.11'
+  Assert-True (-not $old['admxPolicies'].Contains('LinkedEnvironments')) 'LinkedEnvironments must not be expected from 0.1.11'
+  Assert-True (@($old['admxPolicies']['AllowedDrivers']) -contains 'AllowedDrivers_grok') 'AllowedDrivers_grok must stay expected for 0.1.11'
   Assert-True (@($old['cliSubcommands']) -notcontains 'feedback') 'feedback must not be expected from 0.1.11'
   Assert-True (@($old['policySubcommands']) -notcontains 'settings') 'policy settings must not be expected from 0.1.11'
+  $v16 = Get-BaselineForVersion -BaselineObj $baseObj -Version '0.1.16'
+  Assert-True ($v16['admxPolicies'].Contains('LinkedEnvironments')) 'LinkedEnvironments must be expected from 0.1.16'
+  Assert-True (@($v16['admxPolicies']['AllowedDrivers']) -notcontains 'AllowedDrivers_grok') 'AllowedDrivers_grok must not be expected from 0.1.16'
   foreach ($v in @($baseObj.auditedVersions)) {
     $nb = Get-BaselineForVersion -BaselineObj $baseObj -Version $v
     $snapFake = [ordered]@{ version = $v; admxPolicies = $nb['admxPolicies']; cliSubcommands = @($nb['cliSubcommands']); policySubcommands = @($nb['policySubcommands']) }
