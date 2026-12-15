@@ -102,6 +102,13 @@ def baseline_for_version(baseline: dict[str, Any], version: str | None, *, for_p
     for pol, since in (gated.get("admxPolicies") or {}).items():
         if not version_has(since, version):
             narrowed.get("admxPolicies", {}).pop(pol, None)
+    removed = baseline.get("removedIn") or {}
+    for pol, elems in (removed.get("admxElements") or {}).items():
+        if pol not in narrowed.get("admxPolicies", {}):
+            continue
+        drop = {e for e, since in (elems or {}).items() if version_has(since, version)}
+        if drop:
+            narrowed["admxPolicies"][pol] = [e for e in narrowed["admxPolicies"][pol] if e not in drop]
     for field in ("cliSubcommands", "policySubcommands"):
         drop = {name for name, since in (gated.get(field) or {}).items() if not version_has(since, version)}
         if drop:

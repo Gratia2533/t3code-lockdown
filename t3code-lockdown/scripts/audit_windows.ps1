@@ -19,6 +19,7 @@ function Write-Utf8NoBom {
 function ConvertTo-Hashtable {
   param([Parameter(ValueFromPipeline = $true)]$InputObject)
   if ($null -eq $InputObject) { return $null }
+  if ($InputObject -is [string] -or $InputObject -is [ValueType]) { return $InputObject }
   if ($InputObject -is [System.Collections.IDictionary]) {
     $ht = [ordered]@{}
     foreach ($k in $InputObject.Keys) { $ht[$k] = ConvertTo-Hashtable $InputObject[$k] }
@@ -83,6 +84,15 @@ function Get-BaselineForVersion {
   if ($gated.Contains('admxPolicies')) {
     foreach ($k in @($gated['admxPolicies'].Keys)) {
       if (-not (Test-VersionHas -Introduced $gated['admxPolicies'][$k] -Version $Version) -and $b['admxPolicies'].Contains($k)) { $b['admxPolicies'].Remove($k) }
+    }
+  }
+  $removed = if ($b.Contains('removedIn') -and $b['removedIn']) { $b['removedIn'] } else { [ordered]@{} }
+  if ($removed.Contains('admxElements') -and $removed['admxElements']) {
+    foreach ($pol in @($removed['admxElements'].Keys)) {
+      if (-not $b['admxPolicies'].Contains($pol)) { continue }
+      $elemMap = $removed['admxElements'][$pol]
+      $drop = @($elemMap.Keys | Where-Object { Test-VersionHas -Introduced $elemMap[$_] -Version $Version })
+      if ($drop.Count -gt 0) { $b['admxPolicies'][$pol] = @($b['admxPolicies'][$pol] | Where-Object { $drop -notcontains $_ }) }
     }
   }
   foreach ($field in @('cliSubcommands', 'policySubcommands')) {

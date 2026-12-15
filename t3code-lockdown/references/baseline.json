@@ -1,13 +1,15 @@
 {
   "baselineSchemaVersion": 2,
-  "auditedAt": "2026-11-30",
+  "auditedAt": "2026-12-15",
   "auditedCommits": {
     "0.1.11": "b6869fad",
-    "0.1.13": "bc0f04da"
+    "0.1.13": "bc0f04da",
+    "0.1.16": "64fe9a63"
   },
   "auditedVersions": [
     "0.1.11",
-    "0.1.13"
+    "0.1.13",
+    "0.1.16"
   ],
   "policySchemaVersion": 1,
   "requiredEnv": {
@@ -16,10 +18,11 @@
   },
   "profiles": {
     "standard": {
-      "description": "Blocks usage telemetry, T3 Connect, auto/nightly updates, and agent feedback reports while keeping Tailscale remote access usable.",
+      "description": "Blocks usage telemetry, T3 Connect, linked environments, auto/nightly updates, and agent feedback reports while keeping Tailscale remote access usable.",
       "limits": {
         "telemetry": false,
         "connect": false,
+        "linkedEnvironments": false,
         "updates": {
           "mode": "off",
           "allowNightly": false
@@ -37,6 +40,7 @@
       "limits": {
         "telemetry": false,
         "connect": false,
+        "linkedEnvironments": false,
         "webhookTasks": false,
         "browserCookieImport": false,
         "previewTunnel": false,
@@ -100,6 +104,7 @@
       "Clients_remote"
     ],
     "Connect": [],
+    "LinkedEnvironments": [],
     "MaxRuntimeMode": [
       "MaxRuntimeMode"
     ],
@@ -157,13 +162,15 @@
   "introducedIn": {
     "_comment": "Baseline entries that older audited versions do not have. apply tries the full policy first and falls back to leaving out the policy keys listed here only when 't3 policy check' rejects it (an older t3 refuses to start on unknown keys); verify expects them whenever the installed t3 version has them and reports INCOMPLETE when the version cannot be read. Surfaces listed here are not expected from older versions during drift detection.",
     "policyLimits": {
-      "worktreeLayoutCommands": "0.1.12"
+      "worktreeLayoutCommands": "0.1.12",
+      "linkedEnvironments": "0.1.15"
     },
     "policySettings": {
       "agentFeedback.mode": "0.1.12"
     },
     "admxPolicies": {
-      "WorktreeLayoutCommands": "0.1.12"
+      "WorktreeLayoutCommands": "0.1.12",
+      "LinkedEnvironments": "0.1.15"
     },
     "cliSubcommands": {
       "feedback": "0.1.12",
@@ -171,6 +178,14 @@
     },
     "policySubcommands": {
       "settings": "0.1.12"
+    }
+  },
+  "removedIn": {
+    "_comment": "Baseline surfaces retired in a newer audited version. Versions at or after the listed release are not expected to emit them during drift detection.",
+    "admxElements": {
+      "AllowedDrivers": {
+        "AllowedDrivers_grok": "0.1.14"
+      }
     }
   }
 }
