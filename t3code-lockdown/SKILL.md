@@ -7,16 +7,17 @@ description: Lock down T3 Code on a machine so it stops sending usage telemetry,
 
 在新機器上把 T3 Code 鎖到「不送遙測、不能用 T3 Connect、不自動更新」，並透過三層唯讀稽核與版本／Schema 漂移偵測，避免鎖完沒生效或 T3 Code 更新後出現漏網之魚仍誤報安全。
 
-所有已審計版本（目前 `0.1.11`、`0.1.13`）、policy profile、必要環境變數、CLI／ADMX 基準與「哪個版本才有的欄位」（`introducedIn`）都集中在 [`references/baseline.json`](references/baseline.json)（單一真相來源）。
+所有已審計版本（目前 `0.1.11`、`0.1.13`、`0.1.16`）、policy profile、必要環境變數、CLI／ADMX 基準、各版本新增／退場的欄位（`introducedIn`／`removedIn`）都集中在 [`references/baseline.json`](references/baseline.json)（單一真相來源）。
 
 ## 兩層防護與 Profile 分級
 
-- **為什麼要兩層**：使用分析送到 PostHog（`ingest.t3.codes`），relay tracing 送到 Axiom。環境變數只管伺服器端遙測；Managed Policy（`schemaVersion: 1`）強制擋 T3 Connect（Cloudflare Tunnel）、自動更新與進階外連。
+- **為什麼要兩層**：使用分析送到 PostHog（`ingest.t3.codes`），relay tracing 送到 Axiom。環境變數只管伺服器端遙測；Managed Policy（`schemaVersion: 1`）強制擋 T3 Connect（Cloudflare Tunnel）、Linked Environments、自動更新與進階外連。
 - **環境變數**（兩組 profile 皆啟用）：`T3CODE_TELEMETRY_ENABLED=false`、`T3CODE_OTEL_SDK_DISABLED=true`。
 - **Standard profile（預設，`--profile standard` / `-Profile Standard`）**：
   - `limits.telemetry = false`
   - `limits.connect = false`
-  - `limits.updates = { mode: "off", allowNightly: false }`（`allowNightly: false` 停用 nightly 通道，0.1.13 官方文件仍列為有效欄位）
+  - `limits.linkedEnvironments = false`（**0.1.15+**：停用 Linked environments 跨機器連結、agent 委派與搬移 thread；0.1.16 起此功能已離開 Labs 變成預設開啟）
+  - `limits.updates = { mode: "off", allowNightly: false }`（`allowNightly: false` 停用 nightly 通道，0.1.16 官方文件仍列為有效欄位）
   - `settings["agentFeedback.mode"] = { value: "off", locked: true }`（**0.1.12+**：鎖死 Settings → Labs → Agent feedback 為 Off，同時停用 `t3 feedback` CLI 與 agent 回報工具）
   - 不設定 `limits.clients`，保留手機經由 Tailscale 連線的能力。
 - **Strict profile（`--profile strict` / `-Profile Strict`）**：在 Standard 基礎上再加鎖以下項目（不影響 Tailscale 手機操作）：
@@ -27,7 +28,7 @@ description: Lock down T3 Code on a machine so it stops sending usage telemetry,
   - `settings.enableProviderUpdateChecks = { value: false, locked: true }`（鎖死背景 provider CLI 更新檢查）
 - **依版本產生 policy（`introducedIn`）**：T3 Code 遇到不認得的 policy 欄位會**拒絕啟動**（實測 0.1.11 會拒絕 `agentFeedback.mode` 與 `limits.worktreeLayoutCommands`）。`apply` 以 `t3` 本身為準：先用含所有欄位的完整 policy 跑 `t3 policy check`，只有被拒絕時才改用略過版本限定欄位的版本再驗一次（日誌會寫明 t3 的 exit code 與第一行訊息），兩者都被拒絕就中止。`verify` 用同樣的判斷：對完整 profile 跑 `t3 policy check`，`t3` 接受就要求所有鎖定（即使 `introducedIn` 對照表認為該版本沒有）；被拒絕時才依 `t3 --version` 與 `introducedIn` 放寬，並以 `policy.version_gated`（INFO）列出略過的欄位；**被拒絕又讀不到版本時一律回報 `INCOMPLETE`，絕不默默放寬**。**`t3 policy check` 的三種結果（apply 與 verify 共用同一套規則）**：接受（exit 0）、**拒絕**（t3 有回答但不接受，其他非 0 exit code）、**無法執行**（逾時 60 秒 exit 124、無法執行 126、找不到 127、被訊號終止 128+N 或負值、沒有 exit code）。無法執行不算被拒絕：`apply` 立即中止、不寫入、不嘗試後備 policy，日誌寫明原因（逾時／無法執行／找不到／被訊號終止／沒有 exit code）與建議做法；`verify` 的 `policy.version_gated` 與 `policy.cli_check` 都回報 `INCOMPLETE`，版本限定欄位列為未驗證，不會依 `introducedIn` 放寬。`apply` 沒有寫入 policy 時，報告會多一項 `apply.policy`：無法執行或找不到 `t3` 為 `INCOMPLETE`；t3 拒絕、sudo／系統管理員權限不足或寫入失敗為 `FAIL`；既有 policy 保持不變。`t3 policy check` 與 server 啟動使用同一個 `readManagedPolicyFile` 驗證（0.1.11 對含新欄位的 policy 兩者都以 exit 77 拒絕），並已用真實 0.1.11／0.1.13 server 實測 standard 與 strict：後備 policy 能啟動且 verify 為 `VERIFIED`。`settings.json` 的 `agentFeedback.mode` 檢查與版本無關，永遠執行。找不到 `t3` 時（僅在 `--allow-unvalidated-policy` 下）會略過版本限定欄位以免舊版無法啟動，verify 同樣回報 `INCOMPLETE`。**升級 T3 Code 後請重新跑 `apply`**，否則舊 policy 缺少新鎖定項，`verify` 會回報 `FAIL`。
 - **Agent feedback 與遙測的關係**：依 0.1.13 原始碼，agent feedback 報告是以 `agent.feedback` 事件走同一條使用分析管道送出，遙測關閉（環境變數或 `limits.telemetry=false`）時不會送出；policy 鎖定是額外的縱深防護，避免在本機蒐集報告或被使用者／agent 打開。`verify` 也會檢查 `settings.json` 的 `agentFeedback.mode`：policy 檔已鎖定**且**執行期確認 running server 載入了同一份 policy（`t3 policy show` 與 `server-runtime.json` 指紋一致）時只以 INFO 呈現；尚未確認載入時回報 `PENDING_RESTART`；policy 沒有鎖定（如 `--no-policy`）且不是 `off` 則 `FAIL`。（`t3 policy settings` 只列出可管理的設定與**預設值**，無法讀出實際生效值，所以改以 policy 指紋作為證據。）
-- **兩者都涵蓋不到的項目**（例如 `publishAgentActivity` 到 0.1.13 仍不在 `t3 policy settings` 可管理清單中，強行寫入會導致 T3 Code 拒絕啟動）：見「手動項目總整理」。
+- **兩者都涵蓋不到的項目**（例如 `publishAgentActivity` 到 0.1.16 仍不在 `t3 policy settings` 可管理清單中，強行寫入會導致 T3 Code 拒絕啟動）：見「手動項目總整理」。
 
 ## Agent 鐵則
 
@@ -169,7 +170,7 @@ WSL2 backend 時，手機連的是 WSL 內 server，需確認該 server 可從 t
 ## 手動項目總整理（腳本涵蓋不到）
 
 1. **iOS App**：Diagnostics 兩個開關（Send crash reports / Send connection traces）。
-2. **Publish agent activity**：在 host Settings → Sharing & access 確認關閉（`verify` 會檢視 `settings.json`，但到 0.1.13 仍無法由 `policy.json` 鎖定）。
+2. **Publish agent activity**：在 host Settings → Sharing & access 確認關閉（`verify` 會檢視 `settings.json`，但到 0.1.16 仍無法由 `policy.json` 鎖定）。
 3. **Agent feedback**（0.1.12+）：在 host Settings → Labs → Agent feedback 確認為 Off。policy 已鎖定時應顯示受管理；這台機器沒有套用 policy（例如 `--no-policy` 或 MDM），或 verify 尚未達 `VERIFIED` 時請人工確認。
 4. **app.t3.codes**：無關閉開關，請避免使用。
 
